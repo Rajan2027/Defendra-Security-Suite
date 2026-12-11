@@ -1,0 +1,6 @@
+psutil>=5.9
+# optional, only for --tray:
+# pystray>=0.19
+# pillow>=10
+# optional, for YARA rule scanning:
+# yara-python>=4.5

@@ -1,0 +1,32 @@
+[
+  {
+    "title": "Certutil used to download a file",
+    "severity": "HIGH",
+    "technique": "T1105",
+    "tactic": "Command and Control",
+    "all": [
+      {"field": "name", "op": "equals", "value": "certutil.exe"},
+      {"field": "command_line", "op": "contains", "value": ["-urlcache", "-split"]}
+    ]
+  },
+  {
+    "title": "Mshta running a remote script",
+    "severity": "HIGH",
+    "technique": "T1218.005",
+    "tactic": "Defense Evasion",
+    "all": [
+      {"field": "name", "op": "equals", "value": "mshta.exe"},
+      {"field": "command_line", "op": "regex", "value": "https?://"}
+    ]
+  },
+  {
+    "title": "Script host launched by an Office program",
+    "severity": "MEDIUM",
+    "any": [
+      {"field": "name", "op": "equals", "value": ["wscript.exe", "cscript.exe"]}
+    ],
+    "all": [
+      {"field": "parent_name", "op": "equals", "value": ["winword.exe", "excel.exe", "outlook.exe"]}
+    ]
+  }
+]
