@@ -66,7 +66,11 @@ class YaraEngine:
         if not sources:
             self.note = f"no usable .yar files in {folder}"
             return
-        self.rules = yara.compile(filepaths=sources)
+        try:
+            self.rules = yara.compile(filepaths=sources)
+        except Exception as e:                       # each file compiled alone, but not together (shared includes, externals)
+            self.note = f"YARA rules could not be combined ({type(e).__name__}); YARA scanning is off"
+            return
         self.count = len(sources)
 
     def scan_file(self, path):

@@ -20,6 +20,36 @@ NAME = "defendra"
 LABEL = "com.defendra.agent"
 
 
+def untrusted_paths(paths, trusted_uids=(0,), limit=5):
+    """Paths that a non-administrator could change. A service that runs as root/SYSTEM from code such a user can edit hands that
+    user administrator rights the next time it starts, so a system-wide install refuses to proceed (see install())."""
+    found = []
+    mask = 0o002 if config.IS_MAC else 0o022              # macOS app folders are group-writable by the admin group
+    for p in paths:
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        if st.st_uid not in trusted_uids or st.st_mode & mask:
+            found.append(str(p))
+            if len(found) >= limit:
+                break
+    return found
+
+
+def install_paths():
+    """Everything the service would execute or that decides where it is read from: main.py, the package and every parent folder."""
+    pkg = MAIN.parent / "defendra"
+    out = [MAIN, *MAIN.parents, pkg]
+    out += [p for p in pkg.rglob("*") if p.suffix == ".py" or p.is_dir()] if pkg.is_dir() else []
+    return out
+
+
+def _user_writable_windows(main=None):
+    """Windows: a SYSTEM task that runs code from a user profile is the same hazard; ACLs are not inspected, the location is."""
+    return [str(MAIN)] if str(MAIN).lower().startswith(str(Path.home()).lower()) else []
+
+
 def _exec_args(auto):
     args = [sys.executable, str(MAIN), "--headless"]
     if auto:
@@ -73,9 +103,21 @@ def _plan(auto):
     raise RuntimeError(f"Unsupported platform: {sys.platform}")
 
 
-def install(auto=False, dry_run=False):
+def install(auto=False, dry_run=False, allow_user_writable=False):
     files, cmds = _plan(auto)
     actions = [f"write {p}" for p in files] + [" ".join(c) for c in cmds]
+    system_wide = config.IS_WINDOWS or config.is_admin()
+    risky = []
+    if system_wide:
+        risky = _user_writable_windows() if config.IS_WINDOWS else untrusted_paths(install_paths())
+    if risky:
+        advice = ("Defendra's files can be changed by a non-administrator (" + ", ".join(risky[:3]) + "). A service running as "
+                  "root/SYSTEM from them is a privilege-escalation risk. Install Defendra into a protected folder owned by root/"
+                  "Administrator, or install it as your own user (without sudo). To accept the risk anyway, add --allow-user-writable.")
+        if dry_run:
+            actions.insert(0, "WARNING: " + advice)
+        elif not allow_user_writable:
+            raise RuntimeError(advice)
     if dry_run:
         return actions, files
     if config.IS_WINDOWS and not config.is_admin():

@@ -61,7 +61,7 @@ def _condition(c):
             try:
                 compiled.append(re.compile(v, re.I))
             except re.error as e:
-                raise RuleError(f"invalid regex: {e}")
+                raise RuleError(f"invalid regex: {e}") from None
         return field, op, compiled
     return field, op, [v.lower() for v in values]
 

@@ -5,6 +5,7 @@ Elastic, Graylog, rsyslog). Full alert detail is included because the destinatio
 network. Plain syslog (UDP/TCP) is not encrypted.
 """
 import json
+import os
 import socket
 import threading
 from pathlib import Path
@@ -13,7 +14,24 @@ from queue import Empty, Full, Queue
 from . import attack
 
 CEF_SEV = {"INFO": 1, "LOW": 3, "MEDIUM": 5, "HIGH": 8, "CRITICAL": 10}
-DEFAULT = {"enabled": False, "jsonl_path": "", "syslog_host": "", "syslog_port": 514, "syslog_proto": "udp"}
+DEFAULT = {"enabled": False, "jsonl_path": "", "syslog_host": "", "syslog_port": 514, "syslog_proto": "udp",
+           "jsonl_max_mb": 50, "jsonl_backups": 3}      # size cap per file and how many rotated copies to keep (0 MB = never rotate)
+
+
+def rotate_if_needed(path, max_mb, backups):
+    """Rename path -> path.1 -> path.2 ... once it reaches max_mb, dropping the oldest. Returns True if rotated."""
+    try:
+        limit = int(float(max_mb) * 1024 * 1024)
+        backups = max(1, int(backups))
+        if limit <= 0 or path.stat().st_size < limit:
+            return False
+    except (OSError, ValueError, TypeError):
+        return False
+    for i in range(backups, 0, -1):                              # oldest copy is overwritten by the next-oldest
+        src = path if i == 1 else path.with_name(f"{path.name}.{i - 1}")
+        if src.exists():
+            os.replace(src, path.with_name(f"{path.name}.{i}"))
+    return True
 
 
 def _hdr(s):
@@ -107,7 +125,9 @@ class SiemExporter:
             if self.s["jsonl_path"]:
                 p = Path(self.s["jsonl_path"])
                 p.parent.mkdir(parents=True, exist_ok=True)
-                with open(p, "a", encoding="utf-8") as f:
+                rotate_if_needed(p, self.s["jsonl_max_mb"], self.s["jsonl_backups"])
+                fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)      # full alert detail: private to this user
+                with os.fdopen(fd, "a", encoding="utf-8") as f:
                     f.write(to_json(alert) + "\n")
             if self.s["syslog_host"]:
                 self._syslog(to_cef(alert))
@@ -119,8 +139,9 @@ class SiemExporter:
         msg = f"<134>{socket.gethostname()} {cef}".encode("utf-8")[:8000]
         addr = (self.s["syslog_host"], int(self.s["syslog_port"]))
         if self.s["syslog_proto"] == "udp":
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                sock.sendto(msg, addr)
+            family, _, _, _, target = socket.getaddrinfo(addr[0], addr[1], type=socket.SOCK_DGRAM)[0]      # IPv4 or IPv6
+            with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                sock.sendto(msg, target)
         else:
             with socket.create_connection(addr, timeout=5) as sock:
                 sock.sendall(msg + b"\n")

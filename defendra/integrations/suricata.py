@@ -16,6 +16,8 @@ from ..ui_model import is_public_ip
 
 SEVERITY = {1: "HIGH", 2: "MEDIUM", 3: "LOW"}          # Suricata: 1 is the most severe
 
+MAX_CHUNK = 8 * 1024 * 1024        # read at most this much per poll: a big backlog or a huge line must not exhaust memory
+
 CANDIDATES = [
     r"C:\Program Files\Suricata\log\eve.json",
     r"C:\Program Files (x86)\Suricata\log\eve.json",
@@ -81,10 +83,12 @@ class Suricata(Integration):
             return
         with open(path, "rb") as f:
             f.seek(self.pos)
-            data = f.read()
+            data = f.read(MAX_CHUNK)
         end = data.rfind(b"\n")
-        if end < 0:                                # a line is still being written
-            return
+        if end < 0:
+            if len(data) >= MAX_CHUNK:             # one line longer than the cap is not an EVE event: skip it, do not stall forever
+                self.pos += len(data)
+            return                                 # otherwise a line is still being written
         self.pos += end + 1
         for line in data[:end].decode("utf-8", "replace").splitlines():
             alert = parse_eve_line(line)

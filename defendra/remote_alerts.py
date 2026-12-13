@@ -21,6 +21,7 @@ import urllib.request
 from email.message import EmailMessage
 
 from .alerts import Alert, SEVERITIES
+from .util import one_line
 
 DEFAULT = {
     "enabled": False,
@@ -167,6 +168,7 @@ class RemoteNotifier:
     def _post_json(self, url, payload):
         req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
                                      headers={"Content-Type": "application/json", "User-Agent": "Defendra"})
+        # urllib turns a redirected POST into a body-less GET, so the alert text is never re-sent to another address.
         with urllib.request.urlopen(req, timeout=self.s["timeout_seconds"], context=ssl.create_default_context()) as r:
             if r.status >= 300:
                 raise urllib.error.HTTPError(url, r.status, "error", r.headers, None)
@@ -181,7 +183,9 @@ class RemoteNotifier:
 
     def _send_email(self, subject, text):
         msg = EmailMessage()
-        msg["Subject"], msg["From"], msg["To"] = subject, self.s["smtp_from"], self.s["smtp_to"]
+        # The subject is built from an alert title, which an attacker can influence (a file name with a line break). A line break in
+        # an e-mail header is rejected by the mail library, which would let a crafted name silence the e-mail channel.
+        msg["Subject"], msg["From"], msg["To"] = one_line(subject, 200), self.s["smtp_from"], self.s["smtp_to"]
         msg.set_content(text)
         port = int(self.s["smtp_port"])
         ctx = ssl.create_default_context()

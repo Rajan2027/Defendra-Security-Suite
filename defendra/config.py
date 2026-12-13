@@ -1,8 +1,11 @@
 """Defendra configuration: paths, defaults, and user overrides."""
+import copy
 import json
 import os
 import platform
 from pathlib import Path
+
+from .util import atomic_write_text
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_LINUX = platform.system() == "Linux"
@@ -100,6 +103,8 @@ DEFAULTS = {
     # --- alerts -------------------------------------------------------
     "desktop_notifications": True,
     "alert_dedupe_seconds": 300,
+    "alert_retention_days": 90,        # alerts older than this are dropped from the local database (0 = keep forever)
+    "alert_max_rows": 500000,          # hard cap on stored alerts; the hash-chained audit log is not affected
     # --- real security tools (each "auto", "on" or "off"; see README) ----
     "integrations": {"defender": "auto", "sysmon": "auto", "suricata": "auto",
                      "osquery": "auto", "yara": "auto", "clamav": "auto"},
@@ -111,7 +116,8 @@ DEFAULTS = {
     "selfprotect_poll_seconds": 15,
     "heartbeat_gap_seconds": 90,
     # --- SIEM export (off by default; see README) ---------------------
-    "siem": {"enabled": False, "jsonl_path": "", "syslog_host": "", "syslog_port": 514, "syslog_proto": "udp"},
+    "siem": {"enabled": False, "jsonl_path": "", "syslog_host": "", "syslog_port": 514, "syslog_proto": "udp",
+             "jsonl_max_mb": 50, "jsonl_backups": 3},
     # --- fleet reporting (off until enrolled; see README) -----------------
     "fleet": {"enabled": False, "ca_file": "", "accept_policy": False, "accept_commands": False, "heartbeat_seconds": 60, "allow_insecure_http": False},
     # --- remote alerts (off by default; see README) -------------------
@@ -122,22 +128,79 @@ DEFAULTS = {
 }
 
 
+LAST_PROBLEM = None          # why the last load() fell back to defaults (or fixed a value), for the dashboard and an alert
+
+# Settings that drive polling loops or limits: (key, smallest sane value). A zero or negative poll interval would spin a CPU core,
+# and a string where a number belongs would crash a monitor thread, so bad values are replaced by the default and reported.
+_NUMERIC_MINIMUMS = {
+    "block_ttl_seconds": 0, "process_poll_seconds": 1, "cpu_miner_threshold": 1, "cpu_miner_seconds": 1,
+    "fim_poll_seconds": 1, "ransomware_poll_seconds": 1, "persistence_poll_seconds": 1, "winevent_poll_seconds": 1,
+    "scan_new_files_seconds": 1, "max_scan_size_mb": 1, "entropy_threshold": 1, "network_poll_seconds": 1,
+    "portscan_unique_ports": 2, "conn_flood_per_ip": 2, "auth_poll_seconds": 1, "bruteforce_attempts": 2,
+    "bruteforce_window_seconds": 1, "alert_dedupe_seconds": 0, "selfprotect_poll_seconds": 1, "heartbeat_gap_seconds": 1,
+}
+_LIST_KEYS = ("never_block_ips", "protected_process_names", "suspicious_exec_dirs", "fim_watch_paths", "canary_dirs",
+              "ransomware_watch_dirs", "scan_dirs", "suspicious_ports")
+_DICT_KEYS = ("report", "feeds", "reputation", "ransomware", "integrations", "correlation", "siem", "fleet", "remote_alerts")
+
+
+def _merge(base, override):
+    """Recursively copy `override` into `base`, so a partial section (for example only fleet.enabled) keeps the other defaults."""
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            _merge(base[key], value)
+        else:
+            base[key] = value
+
+
+def _sanitize(cfg, problems):
+    """Replace values that would break or spin a monitor with the default. Never loosens a security setting."""
+    for key, minimum in _NUMERIC_MINIMUMS.items():
+        value = cfg.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or value < minimum:
+            problems.append(f"{key} must be a number of at least {minimum}; the default was used")
+            cfg[key] = DEFAULTS[key]
+    for key in _LIST_KEYS:
+        if not isinstance(cfg.get(key), list):
+            problems.append(f"{key} must be a list; the default was used")
+            cfg[key] = list(DEFAULTS[key])
+    for key in _DICT_KEYS:
+        if not isinstance(cfg.get(key), dict):
+            problems.append(f"{key} must be an object; the default was used")
+            cfg[key] = copy.deepcopy(DEFAULTS[key])
+    if cfg.get("response_mode") not in ("alert_only", "auto"):
+        problems.append("response_mode must be alert_only or auto; alert_only was used")
+        cfg["response_mode"] = "alert_only"          # the safe choice when the value cannot be understood
+
+
 def load():
+    """Read ~/.defendra/config.json over the defaults. A damaged file never stops Defendra: the defaults (alert-only) are used
+    and the reason is kept in `LAST_PROBLEM`, which the engine turns into an alert so it is not silent."""
+    global LAST_PROBLEM
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     QUARANTINE_DIR.mkdir(parents=True, exist_ok=True)
-    cfg = dict(DEFAULTS)
+    cfg = copy.deepcopy(DEFAULTS)
+    problems = []
     if CONFIG_PATH.exists():
         try:
-            cfg.update(json.loads(CONFIG_PATH.read_text()))
-        except (OSError, json.JSONDecodeError):
-            pass
+            user = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if not isinstance(user, dict):
+                raise ValueError("top level must be an object")
+            _merge(cfg, user)
+        except (OSError, ValueError) as e:                 # JSONDecodeError and UnicodeDecodeError are ValueErrors
+            problems.append(f"config.json could not be used ({type(e).__name__}); defaults were used")
     else:
-        CONFIG_PATH.write_text(json.dumps(DEFAULTS, indent=2))
+        try:
+            atomic_write_text(CONFIG_PATH, json.dumps(DEFAULTS, indent=2))      # private from the first byte: it may hold tokens
+        except OSError as e:
+            problems.append(f"config.json could not be created ({type(e).__name__})")
     if not IS_WINDOWS:
         try:
             os.chmod(CONFIG_PATH, 0o600)      # may contain tokens or an SMTP password
         except OSError:
             pass
+    _sanitize(cfg, problems)
+    LAST_PROBLEM = "; ".join(problems)[:500] if problems else None
     return cfg
 
 

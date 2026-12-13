@@ -8,6 +8,9 @@ from pathlib import Path
 
 from . import config
 from .alerts import Alert
+from .util import atomic_write_text
+
+FULL_REHASH_SECONDS = 600       # unchanged-looking files are re-hashed at least this often (guards against forged timestamps)
 
 CANARY_NAMES = ["~aaa_defendra_canary.docx", "~zzz_defendra_canary.xlsx"]
 CANARY_CONTENT = b"DEFENDRA-CANARY-DO-NOT-EDIT\n" + b"0" * 2048
@@ -21,7 +24,12 @@ def _hash(path):
     return h.hexdigest()
 
 
-def _snapshot(paths):
+def _snapshot(paths, previous=None):
+    """{path: {sha, mtime, size, ctime, mode}} for every file under `paths`.
+
+    With `previous` (the last snapshot), a file whose size, modification time and change time are all unchanged keeps its old
+    hash instead of being read again. ctime cannot be set by ordinary tools, so a file edited with a forged mtime still
+    differs. This keeps a 15-second poll from re-reading every protected file each time."""
     snap = {}
     for p in map(Path, paths):
         try:
@@ -29,7 +37,15 @@ def _snapshot(paths):
             for f in files:
                 try:
                     st = f.stat()
-                    snap[str(f)] = {"sha": _hash(f), "mtime": st.st_mtime, "size": st.st_size, "mode": st.st_mode & 0o7777}
+                    key = str(f)
+                    old = previous.get(key) if previous else None
+                    if (old and "sha" in old and old.get("size") == st.st_size and old.get("mtime") == st.st_mtime
+                            and old.get("ctime") == st.st_ctime):
+                        sha = old["sha"]
+                    else:
+                        sha = _hash(f)
+                    snap[key] = {"sha": sha, "mtime": st.st_mtime, "size": st.st_size, "ctime": st.st_ctime,
+                                 "mode": st.st_mode & 0o7777}
                 except (OSError, PermissionError):
                     continue
         except (OSError, PermissionError):
@@ -43,17 +59,37 @@ class FileIntegrityMonitor:
         self._stop = threading.Event()
         self.baseline = {}
         self.canaries = []
+        self._last_full_hash = 0.0
 
     # -- baseline ------------------------------------------------------
     def build_baseline(self):
         self.baseline = _snapshot(self.cfg["fim_watch_paths"])
-        config.BASELINE_PATH.write_text(json.dumps(self.baseline))
+        self._last_full_hash = time.time()             # everything was just hashed, so the first poll can reuse those hashes
+        self._save_baseline()
         return len(self.baseline)
 
-    def load_baseline(self):
+    def _save_baseline(self):
         try:
-            self.baseline = json.loads(config.BASELINE_PATH.read_text())
-        except (OSError, json.JSONDecodeError):
+            atomic_write_text(config.BASELINE_PATH, json.dumps(self.baseline))
+        except OSError:
+            self.limited = "Could not save the file-integrity baseline"
+
+    limited = None
+
+    def load_baseline(self):
+        """Read the stored baseline. A missing file is a first run. A file that exists but cannot be read is different: rebuilding
+        it silently would accept whatever changed while it was damaged, so that is reported."""
+        try:
+            data = json.loads(config.BASELINE_PATH.read_text())
+            if not isinstance(data, dict):
+                raise ValueError("not an object")
+            self.baseline = data
+        except FileNotFoundError:
+            self.build_baseline()
+        except (OSError, ValueError):                  # JSONDecodeError is a ValueError
+            self.alerts.emit(Alert("MEDIUM", "HIDS", "File-integrity baseline was unreadable and has been rebuilt",
+                                   "Changes made while it was damaged cannot be detected. Check who can write to ~/.defendra.",
+                                   path=str(config.BASELINE_PATH)))
             self.build_baseline()
 
     # -- canaries (ransomware tripwires) ------------------------------
@@ -65,7 +101,8 @@ class FileIntegrityMonitor:
                     p.parent.mkdir(parents=True, exist_ok=True)
                     if not p.exists():
                         p.write_bytes(CANARY_CONTENT)
-                    self.canaries.append(str(p))
+                    if str(p) not in self.canaries:
+                        self.canaries.append(str(p))
                 except OSError:
                     continue
 
@@ -81,13 +118,19 @@ class FileIntegrityMonitor:
                 self._raise("CRITICAL", "Ransomware canary file unreadable", c)
 
     def _raise(self, sev, title, path, detail=""):
-        self.alerts.emit(Alert(sev, "HIDS", title, detail, path=path))
-        if sev == "CRITICAL" and "canary" in title.lower() and self.responder:
+        fresh = self.alerts.emit(Alert(sev, "HIDS", title, detail, path=path))
+        # A canary that stays deleted or changed raises this every 2 s. Respond (a scan of every process's open files) only for a
+        # new alert, not for the repeats that the de-duplication already swallowed.
+        if fresh is not False and sev == "CRITICAL" and "canary" in title.lower() and self.responder:
             self.responder.on_ransomware_suspected(path)
 
     # -- scan loop -----------------------------------------------------
     def check_once(self):
-        current = _snapshot(self.cfg["fim_watch_paths"])
+        now = time.time()
+        full = now - self._last_full_hash >= FULL_REHASH_SECONDS
+        current = _snapshot(self.cfg["fim_watch_paths"], None if full else self.baseline)
+        if full:
+            self._last_full_hash = now
         for path, meta in current.items():
             old = self.baseline.get(path)
             if old is None:
@@ -99,8 +142,9 @@ class FileIntegrityMonitor:
                 self._raise("MEDIUM", "File permissions changed", path, f"{oct(old.get('mode', 0))} -> {oct(meta['mode'])}")
         for path in set(self.baseline) - set(current):
             self._raise("HIGH", "Protected file deleted", path)
-        self.baseline = current
-        config.BASELINE_PATH.write_text(json.dumps(self.baseline))
+        if current != self.baseline:                   # no disk write on the (usual) quiet poll
+            self.baseline = current
+            self._save_baseline()
 
     def run(self):
         if not self.baseline:

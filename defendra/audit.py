@@ -7,6 +7,7 @@ also send alerts off the machine (remote alerts or SIEM export) so a copy exists
 """
 import hashlib
 import json
+import os
 import threading
 from pathlib import Path
 
@@ -46,8 +47,11 @@ class AuditLog:
             entry = json.dumps({"seq": self.seq + 1, "kind": kind, "data": data, "prev": self.last, "hash": h},
                                sort_keys=True, separators=(",", ":"))
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.path, "a", encoding="utf-8") as f:
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)      # private: entries carry command lines and paths
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
                 f.write(entry + "\n")
+                f.flush()
+                os.fsync(f.fileno())                                                   # an acknowledged entry survives a crash
             self.seq, self.last = self.seq + 1, h
 
     def handle(self, alert):

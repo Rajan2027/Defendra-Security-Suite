@@ -20,7 +20,7 @@ import time
 from collections import defaultdict, deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from ..remote_commands import describe, validate_args
 from .store import POLICY_ALLOWED, ROLES, SEVERITIES, Store
@@ -82,6 +82,12 @@ class Fleet:
                     del self.sessions[k]
             self.sessions[sid] = {"csrf": csrf, "exp": time.time() + SESSION_SECONDS, "user": user, "role": role}
         return sid, csrf
+
+    def drop_sessions(self, user, keep=None):
+        """End every session of `user` except `keep` (used after a password change: a stolen cookie must not survive it)."""
+        with self.lock:
+            for k in [k for k, v in self.sessions.items() if v["user"] == user and k != keep]:
+                del self.sessions[k]
 
     def session(self, sid):
         with self.lock:
@@ -216,6 +222,8 @@ def make_handler(fleet: Fleet):
 
         def do_GET(self):
             u = urlparse(self.path)
+            if u.path.startswith("/api/v1/") and not fleet.api_limit.allow(self.ip()):     # before authentication: slows token guessing
+                return self.json(429, {"error": "rate limited"})
             if u.path == "/api/v1/policy":
                 return self.api_policy()
             if u.path == "/api/v1/commands":
@@ -271,8 +279,6 @@ def make_handler(fleet: Fleet):
             ag = self.agent()
             if not ag:
                 return self.json(401, {"error": "unauthorized"})
-            if not fleet.api_limit.allow(self.ip()):
-                return self.json(429, {"error": "rate limited"})
             fleet.store.touch(ag["id"], self.ip())
             return self.json(200, {"commands": fleet.store.pending_for(ag["id"])})
 
@@ -389,7 +395,7 @@ def make_handler(fleet: Fleet):
                       "<p class=bad>This machine has not turned on remote commands, so nothing can be sent. The owner enables it with "
                       "<code>fleet.accept_commands</code> in the agent's config.</p>")
             rows = ""
-            for ts, sev, source, title, pid, path, ip in st.recent_alerts_for(info["id"]):
+            for ts, sev, _source, title, pid, path, ip in st.recent_alerts_for(info["id"]):
                 acts = ""
                 if info["accept_commands"]:
                     if pid and path:
@@ -470,6 +476,8 @@ def make_handler(fleet: Fleet):
                 except ValueError as e:
                     return self.send(400, page("Account", f"<p class=bad>{esc(e)}</p>", s["csrf"], role=s["role"], user=who))
                 st.audit(who, "password changed", who, ip)
+                cookie = SimpleCookie(self.headers.get("Cookie", ""))
+                fleet.drop_sessions(who, keep=cookie["dsess"].value if "dsess" in cookie else None)
                 return self.redirect("/account")
             if not self.need_admin(s, "post " + path):
                 return
@@ -490,7 +498,7 @@ def make_handler(fleet: Fleet):
             if path == "/commands/cancel":
                 if st.cancel_command(f.get("cmd", "")):
                     st.audit(who, "command cancelled", f.get("cmd", ""), ip)
-                return self.redirect("/agent?id=" + f.get("agent", ""))
+                return self.redirect("/agent?id=" + quote(f.get("agent", ""), safe=""))     # form data must never reach a header unquoted
             if path == "/commands/new":
                 info = st.agent_info(f.get("agent", ""))
                 kind = f.get("type", "")
@@ -514,7 +522,7 @@ def make_handler(fleet: Fleet):
                 except ValueError as e:
                     return self.send(400, page("Cannot send", f"<p class=bad>{esc(e)}</p>", s["csrf"], role=s["role"], user=who))
                 st.audit(who, "command queued", f"{info['name']}: {describe(kind, args)} [{cid}]", ip)
-                return self.redirect("/agent?id=" + info["id"])
+                return self.redirect("/agent?id=" + quote(info["id"], safe=""))
             if path.startswith("/users/"):
                 action, target = path.rsplit("/", 1)[-1], f.get("name", "")
                 try:

@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -18,12 +19,18 @@ import psutil
 
 from . import config
 from .alerts import Alert
+from .util import atomic_write_text, is_internet_host
+
+# Firewall tools say this when asked to remove a rule or element that is already gone (for example an nft element whose timeout
+# the kernel already enforced). Removing something that is absent is success, otherwise the block would be retried forever.
+_ALREADY_GONE = ("no such file", "does not exist", "no rules match", "bad rule", "not found", "no such element")
 
 
 class ResponseEngine:
     def __init__(self, cfg, alerts):
         self.cfg, self.alerts = cfg, alerts
         self._blocked = self._load_blocks()            # ip -> time blocked; persisted so expiry survives a restart
+        self._block_lock = threading.RLock()           # detectors, the self-protection timer and the GUI all touch the block table
         self._nft_ready = False
 
     @property
@@ -140,9 +147,22 @@ class ResponseEngine:
             return None
 
     def restore_file(self, quarantined, original_dir):
+        """Move a quarantined file back into `original_dir`. Refuses anything outside the quarantine folder, a malformed
+        name, and an existing file with the same name (it never overwrites)."""
         q = Path(quarantined)
+        try:
+            inside = q.resolve().parent == config.QUARANTINE_DIR.resolve()
+        except OSError:
+            inside = False
+        if not inside or q.suffix != ".quarantined" or q.is_symlink():
+            raise ValueError("not a file inside the Defendra quarantine folder")
+        parts = q.name.split("_", 2)
+        if len(parts) != 3 or not parts[2].removesuffix(".quarantined"):
+            raise ValueError("quarantined file has an unexpected name")
+        target = Path(original_dir) / parts[2].removesuffix(".quarantined")
+        if target.exists():
+            raise FileExistsError(f"{target} already exists; nothing was overwritten")
         os.chmod(q, 0o600)
-        target = Path(original_dir) / q.name.split("_", 2)[2].removesuffix(".quarantined")
         shutil.move(str(q), target)
         return target
 
@@ -160,7 +180,7 @@ class ResponseEngine:
 
     def _save_blocks(self):
         try:
-            self._blocks_file().write_text(json.dumps(self._blocked))
+            atomic_write_text(self._blocks_file(), json.dumps(self._blocked))
         except OSError:
             pass
 
@@ -168,23 +188,30 @@ class ResponseEngine:
     def block_ttl(self):
         return int(self.cfg.get("block_ttl_seconds", 86400))          # 0 = never expire
 
-    def _run_all(self, cmds):
+    def _run_all(self, cmds, absent_ok=False):
+        """Run firewall commands (never through a shell). True when every one worked, or already had its effect:
+        an "exists" reply when adding, and (with `absent_ok`) a "no such rule" reply when removing."""
         ok = True
         for c in cmds:
             try:
                 r = subprocess.run(c, capture_output=True, text=True, timeout=15)
-                ok = ok and (r.returncode == 0 or "exists" in r.stderr.lower())
             except (OSError, subprocess.SubprocessError):
                 ok = False
+                continue
+            said = " ".join(x for x in (r.stderr, r.stdout) if isinstance(x, str)).lower()
+            fine = r.returncode == 0 or "exists" in said or (absent_ok and any(m in said for m in _ALREADY_GONE))
+            ok = ok and fine
         return ok
 
     def block_ip(self, ip, reason="", force=False):
-        if not (self.auto or force) or ip in self._blocked:
+        if not (self.auto or force):
             return False
+        with self._block_lock:
+            if ip in self._blocked:
+                return False
         try:
             a = ipaddress.ip_address(ip)
-            if (not a.is_global or a.is_multicast or a.is_reserved or a.is_unspecified or a.is_link_local
-                    or a.is_loopback or a.is_private):
+            if not is_internet_host(ip):
                 return False                       # never block private, loopback, link-local, CGNAT (Tailscale) etc.
             if ip in set(self.cfg.get("never_block_ips", ())):
                 return False
@@ -218,8 +245,9 @@ class ResponseEngine:
         if ok:
             if config.IS_LINUX and shutil.which("nft"):
                 self._nft_ready = True
-            self._blocked[ip] = time.time()
-            self._save_blocks()
+            with self._block_lock:
+                self._blocked[ip] = time.time()
+                self._save_blocks()
             self._log("IP blocked at firewall",
                       f"{ip}. Reason: {reason}. " + (f"Expires after {ttl // 3600} h." if ttl else "Does not expire."), remote_ip=ip)
         else:
@@ -240,10 +268,11 @@ class ResponseEngine:
                 cmds = [["iptables", "-D", "INPUT", "-s", ip, "-j", "DROP"], ["iptables", "-D", "OUTPUT", "-d", ip, "-j", "DROP"]]
         elif config.IS_WINDOWS:
             cmds = [["netsh", "advfirewall", "firewall", "delete", "rule", f"name=Defendra-Block-{ip}-{d}"] for d in ("in", "out")]
-        ok = self._run_all(cmds) if cmds else False
-        if ok or ip not in self._blocked:
-            self._blocked.pop(ip, None)
-            self._save_blocks()
+        ok = self._run_all(cmds, absent_ok=True) if cmds else False
+        with self._block_lock:
+            if ok or ip not in self._blocked:
+                self._blocked.pop(ip, None)
+                self._save_blocks()
         if ok:
             self._log("IP unblocked", ip, remote_ip=ip)
         return ok
@@ -255,7 +284,9 @@ class ResponseEngine:
             return []
         now = now or time.time()
         released = []
-        for ip, since in list(self._blocked.items()):
+        with self._block_lock:
+            due = [(ip, since) for ip, since in self._blocked.items()]
+        for ip, since in due:
             if now - since > ttl and self.unblock_ip(ip):
                 released.append(ip)
         return released
@@ -265,13 +296,19 @@ class ResponseEngine:
         if not force:                                # only ever on an explicit human request: it cuts every connection
             return False
         try:
+            codes = []
             if config.IS_LINUX:
                 for name in psutil.net_if_addrs():
                     if name != "lo":
-                        subprocess.run(["ip", "link", "set", name, "down"], timeout=10)
+                        codes.append(subprocess.run(["ip", "link", "set", name, "down"], capture_output=True, timeout=10).returncode)
             elif config.IS_WINDOWS:
-                subprocess.run(["powershell", "-NoProfile", "-Command",
-                                "Get-NetAdapter | Disable-NetAdapter -Confirm:$false"], timeout=30)
+                codes.append(subprocess.run(["powershell", "-NoProfile", "-Command",
+                                             "Get-NetAdapter | Disable-NetAdapter -Confirm:$false"], capture_output=True, timeout=30).returncode)
+            else:
+                return False                         # not implemented on this platform: do not claim the host was isolated
+            if not codes or any(c != 0 for c in codes):
+                self._log("Host isolation failed", "Could not disable every network interface (administrator or root rights are needed).")
+                return False
             self.alerts.emit(Alert("CRITICAL", "RESPONSE", "HOST ISOLATED from network", "All interfaces disabled"))
             return True
         except (OSError, subprocess.SubprocessError):
@@ -307,7 +344,7 @@ class ResponseEngine:
     def on_ransomware_behavior(self, paths, reason="it holds files that were just encrypted"):
         """Behaviour-based ransomware response. Stops a process only when exactly ONE unprotected process has one of the
         damaged files open: killing the wrong program (a backup tool, an editor) would be worse than alerting."""
-        if not self.auto:
+        if not self.auto or not paths:
             return
         wanted = set(paths)
         holders = {}

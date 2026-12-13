@@ -1,5 +1,4 @@
 """Network security: new listeners (backdoors), suspicious outbound ports, blocklisted IPs, port scans, floods."""
-import ipaddress
 import threading
 from collections import defaultdict
 
@@ -7,14 +6,11 @@ import psutil
 
 from . import config, feeds
 from .alerts import Alert
+from .util import is_internet_host
 
 
 def _is_private(ip):
-    try:
-        a = ipaddress.ip_address(ip)
-        return a.is_private or a.is_loopback or a.is_link_local or a.is_multicast
-    except ValueError:
-        return True
+    return not is_internet_host(ip)                  # unparsable counts as private: never accuse what we cannot identify
 
 
 class NetworkMonitor:
@@ -24,6 +20,7 @@ class NetworkMonitor:
         self._listeners = None
         self._seen_conns = set()
         self.access_limited = False
+        self._read_ok = True
         self.blocklist = self._load_ips()
 
     @staticmethod
@@ -41,12 +38,16 @@ class NetworkMonitor:
             conns = psutil.net_connections(kind="inet")
         except (psutil.AccessDenied, PermissionError):
             self.access_limited = True
+            self._read_ok = False
             return []
+        self._read_ok = True
         self.access_limited = (not config.is_admin()) and any(c.pid is None for c in conns)
         return conns
 
     def check_once(self):
         conns = self.connections()
+        if not self._read_ok:               # a failed read is not "no sockets": do not forget the listeners we already know
+            return
 
         # --- new listening sockets (possible backdoor) ----------------
         listeners = {(c.laddr.port, c.pid) for c in conns if c.status == psutil.CONN_LISTEN and c.laddr}
@@ -67,14 +68,15 @@ class NetworkMonitor:
                 continue
             rip, rport = c.raddr.ip, c.raddr.port
             if _is_private(rip):
-                if c.laddr and c.status in (psutil.CONN_SYN_RECV, psutil.CONN_ESTABLISHED) and c.laddr.port:
-                    # inbound activity from LAN: count for scan/flood detection
+                if c.laddr and c.status in (psutil.CONN_SYN_RECV, psutil.CONN_ESTABLISHED) and c.laddr.port in listening_ports:
+                    # inbound activity from LAN (a connection to a port we listen on): count for scan/flood detection.
+                    # Our own outbound connections to a LAN server use ephemeral ports and are not evidence of anything.
                     remote_ports_by_ip[rip].add(c.laddr.port)
                     count_by_ip[rip] += 1
                 continue
             if c.laddr and c.laddr.port in listening_ports:       # outbound connections use ephemeral local ports; only
-                remote_ports_by_ip[rip].add(c.laddr.port)         # contact with ports we listen on is scan evidence
-            count_by_ip[rip] += 1
+                remote_ports_by_ip[rip].add(c.laddr.port)         # contact with ports we listen on is scan/flood evidence
+                count_by_ip[rip] += 1
             key = (rip, rport, c.pid)
             if key in self._seen_conns:
                 continue

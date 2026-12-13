@@ -19,8 +19,35 @@ def _sha(path):
         return None
 
 
+FULL_REHASH_SECONDS = 300           # an attacker can restore size/mtime, so everything is re-hashed this often
+
+
+def _stat_key(path):
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return None
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def code_fingerprint():
-    return {str(p.relative_to(PKG_DIR)): _sha(p) for p in sorted(PKG_DIR.rglob("*.py"))}
+    return _fingerprint()[0]
+
+
+def _fingerprint(previous=None):
+    """Return (fingerprint, stat keys). With ``previous`` = (fingerprint, keys), unchanged files are not re-read."""
+    prev_fp, prev_keys = previous if previous else ({}, {})
+    keys = {}
+    fp = {}
+    for p in sorted(PKG_DIR.rglob("*.py")):
+        name = str(p.relative_to(PKG_DIR))
+        key = _stat_key(p)
+        keys[name] = key
+        fp[name] = prev_fp[name] if key is not None and prev_keys.get(name) == key and name in prev_fp else _sha(p)
+    sums = PKG_DIR.parent / "SHA256SUMS.txt"            # the scanner trusts files listed here, so changes to it must be noticed
+    if sums.exists():
+        fp["../SHA256SUMS.txt"] = _sha(sums)
+    return fp, keys
 
 
 class SelfProtection:
@@ -36,7 +63,9 @@ class SelfProtection:
         self.gap = int(cfg.get("heartbeat_gap_seconds", 90))
         self._stop = False
         self.limited = None
-        self.code = code_fingerprint()
+        self.code, self._code_keys = _fingerprint()
+        self._observed = dict(self.code)                  # what was last actually read from disk (the cache); self.code is the baseline
+        self._last_full = time.time()
         self.conf = _sha(config.CONFIG_PATH)
         self._last_verify = 0.0
         self._broken = False
@@ -66,7 +95,11 @@ class SelfProtection:
     def check_once(self, now=None):
         now = now or time.time()
         self._beat(now)
-        now_code = code_fingerprint()
+        full = now - self._last_full >= FULL_REHASH_SECONDS
+        now_code, self._code_keys = _fingerprint(None if full else (self._observed, self._code_keys))
+        self._observed = now_code
+        if full:
+            self._last_full = now
         changed = [f for f in now_code if self.code.get(f) != now_code[f]]
         gone = [f for f in self.code if f not in now_code]
         if changed or gone:

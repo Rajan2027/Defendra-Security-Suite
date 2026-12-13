@@ -53,7 +53,7 @@ def validate_args(kind, args):
     try:
         ipaddress.ip_address(ip)
     except ValueError:
-        raise ValueError("bad IP address")
+        raise ValueError("bad IP address") from None
     return {"ip": str(ipaddress.ip_address(ip))}
 
 

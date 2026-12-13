@@ -27,6 +27,7 @@ from pathlib import Path
 from . import attack, config
 from .alerts import Alert
 from .process_monitor import CMDLINE_RULES
+from .util import atomic_write_text
 
 MAX_READ = 8192
 ALWAYS_HIGH = {"SSH authorized key", "dynamic linker preload", "sudoers rule", "Winlogon setting", "debugger hijack", "AppInit DLL"}
@@ -225,6 +226,7 @@ class PersistenceMonitor:
         self.cfg, self.alerts = cfg, alerts
         self.poll = int(cfg.get("persistence_poll_seconds", 30))
         self.baseline_path = Path(baseline_path) if baseline_path else config.DATA_DIR / "persistence_baseline.json"
+        self.baseline_damaged = False
         self.baseline = self._load()
         self.limited = None
         self._stop = threading.Event()
@@ -236,17 +238,25 @@ class PersistenceMonitor:
                 self.limited = f"Windows registry not readable ({type(e).__name__})"
 
     def _load(self):
+        """Stored baseline, or None on a first run. A baseline that exists but is unreadable sets `baseline_damaged`: silently starting
+        over would accept anything an attacker added while it was broken, so check_once() reports it."""
         try:
             data = json.loads(self.baseline_path.read_text())
-            return data if isinstance(data, dict) else None
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return None
+        except (OSError, ValueError):
+            self.baseline_damaged = True
+            return None
+        if not isinstance(data, dict):
+            self.baseline_damaged = True
+            return None
+        return data
 
     def _save(self):
         try:
-            self.baseline_path.write_text(json.dumps(self.baseline))
+            atomic_write_text(self.baseline_path, json.dumps(self.baseline))
         except OSError:
-            pass
+            self.limited = "Could not save the persistence baseline"
 
     def collect(self):
         unreadable = 0
@@ -274,8 +284,14 @@ class PersistenceMonitor:
         if self.baseline is None:                                  # first run: record, don't alert on what already exists
             self.baseline = {k: v["fp"] for k, v in current.items()}
             self._save()
-            self.alerts.emit(Alert("INFO", "HIDS", "Persistence baseline recorded",
-                                   f"{len(current)} startup/persistence items noted; changes from now on raise alerts"))
+            if self.baseline_damaged:
+                self.baseline_damaged = False
+                self.alerts.emit(Alert("MEDIUM", "HIDS", "Persistence baseline was unreadable and has been rebuilt",
+                                       "Startup items added while it was damaged cannot be detected. Check who can write to ~/.defendra.",
+                                       path=str(self.baseline_path)))
+            else:
+                self.alerts.emit(Alert("INFO", "HIDS", "Persistence baseline recorded",
+                                       f"{len(current)} startup/persistence items noted; changes from now on raise alerts"))
             return
         sd = self.cfg.get("suspicious_exec_dirs", ())
         for key, it in current.items():
@@ -286,8 +302,10 @@ class PersistenceMonitor:
             sev, reasons = assess(it, sd)
             detail = it["location"] + (" - " + "; ".join(reasons) if reasons else "")
             self.alerts.emit(Alert(sev, "HIDS", f"Persistence {verb}: {it['kind']}", detail, path=it["location"]))
-        self.baseline = {k: v["fp"] for k, v in current.items()}
-        self._save()
+        fresh = {k: v["fp"] for k, v in current.items()}
+        if fresh != self.baseline:                                 # write only when something changed
+            self.baseline = fresh
+            self._save()
 
     def run(self):
         while not self._stop.is_set():

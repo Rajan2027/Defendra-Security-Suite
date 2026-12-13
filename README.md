@@ -211,7 +211,7 @@ files** (a flagged `powershell.exe` is stopped, not moved).
 Optional, off by default: HTTPS webhook, Telegram or email. Alert details are omitted unless `include_detail` is set.
 
 ## Tests
-`python -m unittest discover -s tests` (501 tests; about 75% line coverage). CI (`.github/workflows/ci.yml`) runs
+`python -m unittest discover -s tests` (515 tests; about 75% line coverage). CI (`.github/workflows/ci.yml`) runs
 lint and tests on Linux and Windows and requires 72% coverage.
 
 ## If Defendra will not start after unpacking
@@ -246,6 +246,35 @@ reused process id is never hit.
 Known and not fixed:
 * IP blocking is not supported on macOS.
 This was one review pass, not a guarantee; it is not a professional penetration test.
+
+## Defendra's own files
+
+The malware scanner skips a file inside the Defendra folder only when it is byte-for-byte what shipped (checked against
+`SHA256SUMS.txt`); a new or changed file there is still scanned. Self-protection watches `SHA256SUMS.txt` itself, because
+the scanner trusts it. Desktop notifications hand alert text to the system as data and never put it in a command, because
+alert text can contain file and process names that someone else chose.
+
+## Audit hardening (December 2026)
+
+A full code and security audit changed these behaviours. Details of every finding are in `AUDIT_REPORT.md`.
+
+- **Configuration is validated.** A damaged `config.json` (or a wrong type, or a poll interval of 0) no longer breaks or spins a monitor: the
+  default is used, response mode stays `alert_only`, and a MEDIUM "Configuration problem" alert says what was wrong. Partial sections such as
+  `"fleet": {"enabled": true}` now keep the other defaults.
+- **Crashed modules restart** (up to 3 times, with back-off) after raising a "module crashed" alert, instead of staying dead until reboot.
+- **State files are written atomically** (baselines, block list, caches, allowlist) and privately (mode 0600 on Linux/macOS). A baseline that
+  exists but cannot be read is reported rather than silently rebuilt.
+- **Alert storage is bounded:** `alert_retention_days` (default 90, 0 = keep) and `alert_max_rows` (default 500000). The hash-chained audit log is
+  not pruned.
+- **Fewer false positives:** a README that merely mentions "decrypt" or "bitcoin" is no longer a CRITICAL ransom note (two ransom words and a
+  note-like name are needed); our own outbound LAN connections are no longer counted as port scans or floods; Tailscale/CGNAT addresses are
+  treated as private.
+- **Firewall blocks expire correctly** even when the kernel already removed an nft element; `restore_file` only restores from the quarantine
+  folder and never overwrites.
+- **Privileged service install is guarded:** `--install-service` as root/Administrator refuses when non-administrators can edit Defendra's files
+  (a privilege-escalation path). Install into a protected folder, install as your own user, or pass `--allow-user-writable` to accept the risk.
+- **Fleet server:** redirects quote form data (no header injection), API token guessing is rate limited before authentication, other sessions
+  of a user end when that user changes their password, and the database file is private.
 
 ## Honest limits
 * This is user-mode, polling-based software. It is not a kernel driver, does not see everything a commercial EDR sees,

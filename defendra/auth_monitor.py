@@ -4,12 +4,14 @@ Linux:   reads /var/log/auth.log (Debian/Ubuntu), /var/log/secure (RHEL), or jou
 Windows: queries Security event 4625 (failed logon) with wevtutil.
 Needs admin/root (or membership of the 'adm' group on Linux) to read these logs.
 """
+import hashlib
+import os
 import re
 import shutil
 import subprocess
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from pathlib import Path
 
 import ipaddress
@@ -28,6 +30,10 @@ SUDO_FAIL_RX = re.compile(r"sudo:.*authentication failure|sudo:.*incorrect passw
 SU_FAIL_RX = re.compile(r"su: (FAILED SU|authentication failure)", re.I)
 
 
+MAX_TRACKED_SOURCES = 10000      # failed-login sources remembered at once; the key is attacker-chosen, so the table must be bounded
+MAX_SEEN_EVENTS = 2000
+
+
 def _valid_ip(text):
     try:
         ipaddress.ip_address(text)
@@ -44,6 +50,8 @@ class AuthMonitor:
         self._known_users = set()
         self.log_path = next((p for p in ("/var/log/auth.log", "/var/log/secure") if Path(p).exists()), None)
         self._pos = None
+        self._ino = None
+        self._seen_events = OrderedDict()      # Windows: events already counted (polls overlap, so each event is seen twice)
         self.limited = None
         if config.IS_WINDOWS and not config.is_admin():
             self.limited = "Reading the Security log needs Administrator rights"
@@ -51,9 +59,19 @@ class AuthMonitor:
             self.limited = "No readable authentication log found"
 
     # ---- failure bookkeeping ------------------------------------------
+    def _prune_fails(self, now):
+        window = self.cfg["bruteforce_window_seconds"]
+        for k in [k for k, q in self._fails.items() if not q or now - q[-1] > window]:
+            del self._fails[k]
+        if len(self._fails) > MAX_TRACKED_SOURCES:            # a distributed spray: keep the busiest sources, which matter most
+            keep = sorted(self._fails.items(), key=lambda kv: -len(kv[1]))[:MAX_TRACKED_SOURCES // 2]
+            self._fails = defaultdict(deque, keep)
+
     def _register_failure(self, who, ip, user):
-        q = self._fails[ip or who]
         now = time.time()
+        if len(self._fails) >= MAX_TRACKED_SOURCES:
+            self._prune_fails(now)
+        q = self._fails[ip or who]
         q.append(now)
         while q and now - q[0] > self.cfg["bruteforce_window_seconds"]:
             q.popleft()
@@ -92,9 +110,13 @@ class AuthMonitor:
         if self.log_path:
             try:
                 with open(self.log_path, "r", errors="ignore") as f:
+                    st = os.fstat(f.fileno())
                     if self._pos is None:
                         f.seek(0, 2)
                         self._pos = f.tell()
+                    elif st.st_ino != self._ino or st.st_size < self._pos:
+                        self._pos = 0                      # logrotate replaced or truncated the file: read the new one from the top
+                    self._ino = st.st_ino
                     f.seek(self._pos)
                     for line in f:
                         self._handle_line(line)
@@ -124,6 +146,12 @@ class AuthMonitor:
         except (OSError, subprocess.SubprocessError):
             return
         for block in out.split("Event[")[1:]:
+            digest = hashlib.sha256(block.encode("utf-8", "replace")).digest()
+            if digest in self._seen_events:                # the query window overlaps the previous poll: count each event once
+                continue
+            self._seen_events[digest] = True
+            while len(self._seen_events) > MAX_SEEN_EVENTS:
+                self._seen_events.popitem(last=False)
             ip = re.search(r"Source Network Address:\s+(\S+)", block)
             user = re.search(r"Account Name:\s+(\S+)", block.split("Account For Which Logon Failed")[-1]) if "Account For Which Logon Failed" in block else None
             self._register_failure("local", ip.group(1) if ip and ip.group(1) not in ("-", "::1", "127.0.0.1") else None,
