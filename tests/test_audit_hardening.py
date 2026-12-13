@@ -1041,5 +1041,28 @@ class OwnBytecodeTests(Isolated):
         self.assertTrue(self.sc.scan_file(self.pyc))
 
 
+# ---------------------------------------------------------------------------------------------------- report buckets
+class ReportDailyTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "time.tzset is POSIX only")
+    def test_daily_bars_always_add_up_to_the_total_in_every_timezone(self):
+        from defendra import report
+        now = 1_800_000_000.0
+        alerts = [Alert("HIGH", "EDR", f"a{i}", "", ts=now - i * 3600 * 5.3) for i in range(0, 34)]      # spread over ~7.5 days
+        old = os.environ.get("TZ")
+        try:
+            for tz in ("UTC", "America/Los_Angeles", "Asia/Kolkata", "Pacific/Kiritimati", "Pacific/Pago_Pago"):
+                os.environ["TZ"] = tz
+                time.tzset()
+                rep = report.build_report(alerts, now=now, days=7, host="h")
+                self.assertEqual(len(rep["daily"]), 7, tz)
+                self.assertEqual(sum(d["total"] for d in rep["daily"]), rep["total"], tz)
+        finally:
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -398,7 +398,8 @@ class FollowUpTests(unittest.TestCase):
         self.addCleanup(other.cleanup)
         fake = Path(other.name) / "systemd"                        # a user-writable copy pretending to be systemd
         shutil.copy(shutil.which("sleep"), fake)
-        p = subprocess.Popen([str(fake), "30"])
+        # argv[0] stays "sleep" (newer multicall coreutils pick their behaviour from it) while the process is named after the file
+        p = subprocess.Popen(["sleep", "30"], executable=str(fake))
         try:
             time.sleep(0.4)
             eng = self.eng()

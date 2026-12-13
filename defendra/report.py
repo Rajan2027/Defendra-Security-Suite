@@ -49,8 +49,11 @@ def build_report(alerts, health=None, days=7, now=None, triage=None, host=None):
     daily = defaultdict(lambda: {"total": 0, "high": 0})
     for i in range(days):
         daily[day_key(now - (days - 1 - i) * 86400)]
+    first_day = day_key(now - (days - 1) * 86400)
     for a in real:
-        d = daily[day_key(a.ts)]
+        # The period is the last days*24 h, but the bars are calendar days, so the oldest bar is a partial day. Alerts from the
+        # early part of the window belong in that first bar; otherwise the bars add up to less than the report's own total.
+        d = daily[max(day_key(a.ts), first_day)]
         d["total"] += 1
         d["high"] += 1 if a.level >= 3 else 0
     daily_list = [{"day": k, **v} for k, v in sorted(daily.items())][-days:]
