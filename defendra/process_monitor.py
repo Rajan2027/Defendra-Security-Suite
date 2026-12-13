@@ -43,20 +43,24 @@ class ProcessMonitor:
         self._own = psutil.Process().pid
         self.rules = RuleSet.load(config.RULES_DIR)
         self.reputation = None     # optional Reputation; may silence the weak "runs from temp" heuristic
+        self._responded = False    # one automatic response per new process, however many rules it trips
+        self.last_error = None
 
     @property
     def limited(self):
-        return self.rules.note
+        return self.rules.note or self.last_error
 
     def _flag(self, sev, title, proc_info, detail=""):
         pid = proc_info.get("pid")
         self.alerts.emit(Alert(sev, "EDR", title,
                                f"{proc_info.get('name')} (pid {pid}) cmd: {' '.join(proc_info.get('cmdline') or [])[:300]} {detail}",
                                pid=pid, path=proc_info.get("exe")))
-        if self.responder and sev in ("HIGH", "CRITICAL"):
+        if self.responder and sev in ("HIGH", "CRITICAL") and not self._responded:
+            self._responded = True       # a process that trips three rules is killed once, not three times (and logged once)
             self.responder.on_malicious_process(pid, title, exe=proc_info.get("exe"), create_time=proc_info.get("create_time"))
 
     def inspect(self, info):
+        self._responded = False
         name = (info.get("name") or "").lower()
         exe = (info.get("exe") or "")
         exe_l = exe.lower()
@@ -109,24 +113,31 @@ class ProcessMonitor:
             rows.append(p.info)
         return rows
 
+    def _poll_once(self):
+        current = set()
+        for p in psutil.process_iter(["pid", "name", "exe", "cmdline", "username", "create_time", "cpu_percent"]):
+            info = p.info
+            pid = info["pid"]
+            current.add(pid)
+            if pid == self._own:
+                continue
+            if self._known.get(pid) != info["create_time"]:      # new process (or recycled pid)
+                self._known[pid] = info["create_time"]
+                self.inspect(info)
+            self.check_cpu_miner(info, info.get("cpu_percent") or 0.0)
+        for gone in set(self._known) - current:
+            self._known.pop(gone, None)
+            self._cpu_hot.pop(gone, None)
+
     def run(self):
         for p in psutil.process_iter(["pid", "create_time"]):      # prime cpu_percent & baseline
             self._known[p.info["pid"]] = p.info["create_time"]
         while not self._stop.is_set():
-            current = set()
-            for p in psutil.process_iter(["pid", "name", "exe", "cmdline", "username", "create_time", "cpu_percent"]):
-                info = p.info
-                pid = info["pid"]
-                current.add(pid)
-                if pid == self._own:
-                    continue
-                if self._known.get(pid) != info["create_time"]:      # new process (or recycled pid)
-                    self._known[pid] = info["create_time"]
-                    self.inspect(info)
-                self.check_cpu_miner(info, info.get("cpu_percent") or 0.0)
-            for gone in set(self._known) - current:
-                self._known.pop(gone, None)
-                self._cpu_hot.pop(gone, None)
+            try:
+                self._poll_once()
+                self.last_error = None
+            except Exception as e:                                 # one bad poll must not end process monitoring for good
+                self.last_error = f"Process scan failed: {type(e).__name__}"
             self._stop.wait(self.cfg["process_poll_seconds"])
 
     def stop(self):

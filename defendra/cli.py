@@ -43,6 +43,8 @@ def main():
     ap.add_argument("--tray", action="store_true", help="show a system-tray icon; closing the window keeps Defendra running")
     ap.add_argument("--check-tools", action="store_true", help="report which real security engines are installed")
     ap.add_argument("--install-service", action="store_true", help="start Defendra at boot and restart it if it stops")
+    ap.add_argument("--allow-user-writable", action="store_true",
+                    help="with --install-service: install a root/SYSTEM service even though non-administrators can edit Defendra's files (unsafe)")
     ap.add_argument("--uninstall-service", action="store_true", help="remove the startup service")
     ap.add_argument("--enroll", nargs=2, metavar=("URL", "CODE"), help="enroll this machine with a Defendra fleet server")
     ap.add_argument("--client-cert", default="", help="this machine's certificate for mutual TLS (with --enroll)")
@@ -70,7 +72,7 @@ def main():
         from . import service
         try:
             if args.install_service:
-                actions, _ = service.install(auto=args.auto, dry_run=args.dry_run)
+                actions, _ = service.install(auto=args.auto, dry_run=args.dry_run, allow_user_writable=args.allow_user_writable)
             else:
                 actions = service.uninstall(dry_run=args.dry_run)
         except (PermissionError, RuntimeError) as e:

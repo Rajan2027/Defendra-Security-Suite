@@ -188,7 +188,10 @@ class WinEventMonitor:
             self._stop.wait()
             return
         while not self._stop.is_set():
-            self.check_once()
+            try:
+                self.check_once()
+            except Exception as e:                                 # a malformed event must not end the module; show it instead
+                self.problem = f"Event log poll failed ({type(e).__name__})"
             self._stop.wait(self.poll)
 
     def stop(self):

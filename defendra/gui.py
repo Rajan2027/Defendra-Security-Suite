@@ -232,7 +232,7 @@ class DefendraGUI:
 
     def show(self, key):
         self.page = key
-        for k, f in self.pages.items():
+        for f in self.pages.values():
             f.pack_forget()
         self.pages[key].pack(fill="both", expand=True, padx=24, pady=(20, 6))
         for k, b in self.nav_btn.items():
@@ -486,9 +486,17 @@ class DefendraGUI:
 
     def _act_quarantine(self):
         a = self._selected_alert()
-        if a and a.path and messagebox.askyesno("Quarantine file", f"Move this file to quarantine?\n\n{a.path}"):
+        if a and a.path and messagebox.askyesno("Quarantine file", self._quarantine_prompt(a.path)):
             self._bg(lambda: self.engine.response.quarantine_file(a.path, a.title, force=True),
                      lambda r: self._result(bool(r) and not isinstance(r, Exception), "File moved to quarantine.", "Could not quarantine the file."))
+
+    def _quarantine_prompt(self, path):
+        """Confirmation text. A system or program file gets a stronger warning: removing it can break the computer."""
+        text = f"Move this file to quarantine?\n\n{path}"
+        if not self.engine.response.quarantine_allowed(path):
+            text += ("\n\nWARNING: this is an operating-system or program file (or Defendra's own). Moving it can stop programs "
+                     "or Windows/Linux itself from working. Continue only if you are sure it is malicious.")
+        return text
 
     def _act_block(self):
         a = self._selected_alert()
@@ -722,7 +730,7 @@ class DefendraGUI:
             self._notice("Select a detection first.", "muted")
             return
         h = self.scan_rows[sel[0]]
-        if messagebox.askyesno("Quarantine file", f"Move this file to quarantine?\n\n{h.path}"):
+        if messagebox.askyesno("Quarantine file", self._quarantine_prompt(h.path)):
             def done(r):
                 ok = bool(r) and not isinstance(r, Exception)
                 if ok:
@@ -734,7 +742,11 @@ class DefendraGUI:
     def _pump(self):
         try:
             while True:
-                self.calls.get_nowait()()
+                call = self.calls.get_nowait()
+                try:
+                    call()
+                except Exception as e:             # one failing callback must not stop the live updates for good
+                    self._notice(f"Something went wrong updating the window ({type(e).__name__}).", "high")
         except queue.Empty:
             pass
         fresh = []
@@ -750,6 +762,8 @@ class DefendraGUI:
             pass
         if fresh:
             del self.all_alerts[2000:]
+            if len(self._seen) > 5000:             # keep only keys of alerts still listed, so this set cannot grow for ever
+                self._seen = {(x.ts, x.source, x.title) for x in self.all_alerts}
             self._update_status()
             if self.page == "alerts":
                 self._render_alerts()

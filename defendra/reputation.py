@@ -28,6 +28,7 @@ from urllib.parse import urlparse
 
 from . import config
 from .alerts import Alert
+from .util import atomic_write_text, one_line
 
 WEAK_FINDINGS = {"High-entropy (packed/encrypted) executable", "Process running from temp/download location"}
 DEFAULT_PUBLISHERS = ["Microsoft Corporation", "Microsoft Windows", "Google LLC", "Mozilla Corporation"]
@@ -72,8 +73,11 @@ def add_to_allowlist(file_path, note="", path=None):
         raise OSError("cannot read file")
     p = Path(path or ALLOWLIST_PATH)
     p.parent.mkdir(parents=True, exist_ok=True)
+    # The note (or the file's own name, which an attacker chooses) goes on ONE line: a name containing a line break could
+    # otherwise smuggle a second "<hash>  # ..." entry into the allowlist.
+    label = one_line(note or os.path.basename(str(file_path)), 120).strip()
     with open(p, "a", encoding="utf-8") as f:
-        f.write(f"{digest}  # {note or os.path.basename(str(file_path))}\n".replace("\n\n", "\n"))
+        f.write(f"{digest}  # {label}\n")
     return digest
 
 
@@ -234,8 +238,10 @@ class VirusTotal:
             return {}
 
     def _save_cache(self):
+        horizon = time.time() - self.s["cache_days"] * 86400
+        self.cache = {k: v for k, v in self.cache.items() if isinstance(v, dict) and v.get("ts", 0) >= horizon}     # expired entries go
         try:
-            self.cache_path.write_text(json.dumps(self.cache))
+            atomic_write_text(self.cache_path, json.dumps(self.cache))
         except OSError:
             pass
 

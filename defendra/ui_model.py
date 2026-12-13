@@ -3,9 +3,10 @@
 Everything that decides *what* the screen shows (filtering, status, empty/error messages,
 which actions apply to an alert) lives here so it can be unit tested without a display.
 """
-import ipaddress
 import os
 import time
+
+from .util import is_internet_host
 
 # --------------------------------------------------------------------------------------
 # Design tokens. Warm graphite surfaces, one teal accent, muted semantic severity colours.
@@ -69,11 +70,7 @@ def format_ts(ts):
 
 
 def is_public_ip(value):
-    try:
-        a = ipaddress.ip_address(value)
-        return not (a.is_private or a.is_loopback or a.is_link_local or a.is_multicast)
-    except (ValueError, TypeError):
-        return False
+    return is_internet_host(value)
 
 
 def filter_alerts(alerts, severity_filter="All", source="All", text=""):

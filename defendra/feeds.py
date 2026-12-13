@@ -23,9 +23,10 @@ import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from . import config
+from .util import is_internet_host
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 HASH_RE = re.compile(r"\b[0-9a-fA-F]{64}\b")
@@ -59,8 +60,8 @@ def feeds_dir():
 # ----- merged readers used by the detectors ---------------------------------------------------------------------------------
 def _read_set(path, lower=False):
     try:
-        return {(l.strip().lower() if lower else l.strip()) for l in Path(path).read_text().splitlines()
-                if l.strip() and not l.startswith("#")}
+        return {(ln.strip().lower() if lower else ln.strip()) for ln in Path(path).read_text().splitlines()
+                if ln.strip() and not ln.startswith("#")}
     except OSError:
         return set()
 
@@ -92,10 +93,10 @@ def parse_ip_list(text, never=()):
     skip = SAFE_IPS | {str(x) for x in never}
     out = set()
     for line in text.splitlines():
-        line = re.split(r"[#;]", line, 1)[0].strip()
+        line = re.split(r"[#;]", line, maxsplit=1)[0].strip()
         if not line:
             continue
-        tok = re.split(r"[\s,|]+", line, 1)[0].strip().strip('"')
+        tok = re.split(r"[\s,|]+", line, maxsplit=1)[0].strip().strip('"')
         m = V4_PORT_RE.match(tok)
         if m:
             tok = m.group(1)
@@ -103,7 +104,7 @@ def parse_ip_list(text, never=()):
             ip = ipaddress.ip_address(tok)
         except ValueError:
             continue
-        if not ip.is_global or ip.is_multicast:
+        if not is_internet_host(ip):
             continue
         s = str(ip)
         if s not in skip:
@@ -267,7 +268,7 @@ class FeedUpdater:
     def update_feed(self, f):
         name = f["name"]
         try:
-            url = f["url"].replace("{key}", self.key) if "{key}" in f["url"] else f["url"]
+            url = f["url"].replace("{key}", quote(self.key, safe="")) if "{key}" in f["url"] else f["url"]     # a key cannot add path or query parts
             data = fetch(url, allow_insecure=self.s["allow_insecure_http"])
             text = data.decode("utf-8", errors="ignore")
             entries = parse_ip_list(text, self.cfg.get("never_block_ips", [])) if f["kind"] == "ips" else parse_hash_list(text)

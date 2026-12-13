@@ -19,9 +19,9 @@ def load_backend():
         import pystray
         from PIL import Image, ImageDraw
     except ImportError:
-        raise RuntimeError("Tray icon needs: pip install pystray pillow")
+        raise RuntimeError("Tray icon needs: pip install pystray pillow") from None
     except Exception as e:
-        raise RuntimeError(f"No usable desktop tray here ({type(e).__name__})")
+        raise RuntimeError(f"No usable desktop tray here ({type(e).__name__})") from None
     return pystray, Image, ImageDraw
 
 

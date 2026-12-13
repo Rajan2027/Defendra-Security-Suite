@@ -58,6 +58,11 @@ class Store:
     def __init__(self, path):
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.lock = threading.Lock()
+        if os.name != "nt" and str(path) != ":memory:":
+            try:
+                os.chmod(path, 0o600)              # holds password and token hashes and every agent's alerts
+            except OSError:
+                pass
         with self.lock:
             self.db.executescript("""
               CREATE TABLE IF NOT EXISTS agents(id TEXT PRIMARY KEY, name TEXT, host TEXT, token_hash TEXT UNIQUE,

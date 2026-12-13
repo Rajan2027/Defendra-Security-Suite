@@ -25,9 +25,15 @@ from .selfprotect import SelfProtection
 from .siem import SiemExporter
 
 
+MAX_MODULE_RESTARTS = 3          # a crashed module is restarted this many times (with back-off) before it is left as "error"
+RESTART_BACKOFF_SECONDS = 5
+
+
 class DefendraEngine:
     def __init__(self):
         self.cfg = config.load()
+        self.config_problem = config.LAST_PROBLEM       # a damaged config.json is reported at start-up, never silently ignored
+        self._stopping = threading.Event()
         self.alerts = AlertManager(self.cfg)
         self.response = ResponseEngine(self.cfg, self.alerts)
         self.edr = ProcessMonitor(self.cfg, self.alerts, self.response)
@@ -82,14 +88,25 @@ class DefendraEngine:
             self._state[name] = {"state": state, "detail": detail, "since": time.time()}
 
     def _runner(self, name, module):
+        """Run one module; if it crashes, say so loudly, then restart it a few times with back-off so one transient
+        error (a log that vanished mid-read, a permission blip) does not leave a detector dead until the next reboot."""
         self._set(name, "running", "")
-        try:
-            module.run()
-            self._set(name, "stopped", "Stopped")
-        except Exception as e:                                 # a module must never die silently
-            detail = f"{type(e).__name__}: {e}"
-            self._set(name, "error", detail)
-            self.alerts.emit(Alert("HIGH", "RESPONSE", f"{name} module crashed", detail))
+        restarts = 0
+        while True:
+            try:
+                module.run()
+                self._set(name, "stopped", "Stopped")
+                return
+            except Exception as e:                                 # a module must never die silently
+                detail = f"{type(e).__name__}: {e}"
+                self._set(name, "error", detail)
+                self.alerts.emit(Alert("HIGH", "RESPONSE", f"{name} module crashed", detail))
+                restarts += 1
+                if restarts > MAX_MODULE_RESTARTS or self._stopping.is_set():
+                    return
+                if self._stopping.wait(RESTART_BACKOFF_SECONDS * 2 ** (restarts - 1)):
+                    return
+                self._set(name, "running", f"Restarted after a crash ({restarts}/{MAX_MODULE_RESTARTS})")
 
     def reload_lists(self):
         """Re-read blocklists and YARA rules after a feed update, without restarting."""
@@ -133,16 +150,27 @@ class DefendraEngine:
             self.alerts.emit(Alert("MEDIUM", "REMOTE", "Remote alerts are enabled but misconfigured", "; ".join(self.remote.problems)))
         if self.engines_active:
             self.alerts.emit(Alert("INFO", "RESPONSE", "Real security engines active", ", ".join(self.engines_active)))
+        if self.config_problem:
+            self.alerts.emit(Alert("MEDIUM", "RESPONSE", "Configuration problem", self.config_problem))
         self.alerts.emit(Alert("INFO", "RESPONSE", "Defendra started",
                                f"mode={self.cfg['response_mode']}; modules: {', '.join(self._modules)}"))
 
-    def stop(self):
+    def stop(self, join_seconds=3.0):
+        """Ask every module to stop, then wait briefly (at most `join_seconds` in total) for the threads to finish."""
+        self._stopping.set()
         self.remote.stop()
         self.siem.stop()
         for mod in self._modules.values():
-            mod.stop()
+            try:
+                mod.stop()
+            except Exception as e:                                 # one misbehaving module must not block the rest of shutdown
+                self.alerts.emit(Alert("LOW", "RESPONSE", "Module did not stop cleanly", f"{type(e).__name__}: {e}"))
+        deadline = time.time() + join_seconds
+        for t in list(self._threads.values()):
+            t.join(max(0.0, deadline - time.time()))
 
     def set_mode(self, mode):
-        assert mode in ("alert_only", "auto")
+        if mode not in ("alert_only", "auto"):                     # not an assert: asserts vanish under python -O
+            raise ValueError(f"unknown response mode {mode!r}")
         self.cfg["response_mode"] = mode
         self.alerts.emit(Alert("INFO", "RESPONSE", f"Response mode changed to {mode}"))
