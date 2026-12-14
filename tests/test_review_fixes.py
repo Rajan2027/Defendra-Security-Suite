@@ -392,22 +392,36 @@ class FollowUpTests(unittest.TestCase):
     def test_a_process_merely_named_like_a_system_process_is_not_protected(self):
         import shutil
         import subprocess
-        if not shutil.which("sleep"):
-            self.skipTest("needs a standalone `sleep` program to copy (not available on Windows)")
         other = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)                      # not inside Defendra's own (protected) data folder
         self.addCleanup(other.cleanup)
         fake = Path(other.name) / "systemd"                        # a user-writable copy pretending to be systemd
-        shutil.copy(shutil.which("sleep"), fake)
-        # argv[0] stays "sleep" (newer multicall coreutils pick their behaviour from it) while the process is named after the file
-        p = subprocess.Popen(["sleep", "30"], executable=str(fake))
-        try:
+        p = None
+        # Copy a real program under the name "systemd" and use it only if the copy genuinely keeps running. A multicall binary
+        # (newer coreutils, busybox) refuses to run under another name and dies at once; Defendra, rightly, treats a process whose
+        # executable cannot be read as protected, so such a copy would make this test meaningless. A shell runs under any name.
+        for candidate in ("sh", "dash", "bash"):
+            found = shutil.which(candidate)
+            if not found:
+                continue
+            shutil.copy(found, fake)
+            fake.chmod(0o755)
+            trial = subprocess.Popen([str(fake), "-c", "sleep 30; true"])      # "; true" keeps the shell itself alive, not replaced by sleep
             time.sleep(0.4)
+            if trial.poll() is None:
+                p = trial
+                break
+            trial.wait()
+        if p is None:
+            self.skipTest("no program here keeps running when copied under another name (Windows, or only multicall binaries)")
+        try:
             eng = self.eng()
+            self.assertEqual(psutil.Process(p.pid).name().lower(), "systemd")      # really is named like the system process
             self.assertFalse(eng._protected(psutil.Process(p.pid)))
             self.assertTrue(eng.kill_process(p.pid, "t"))
             p.wait(3)
         finally:
             p.kill()
+            p.wait()
 
     def test_the_real_system_process_stays_protected(self):
         if not os.path.exists("/usr/bin/dash") or os.name == "nt":

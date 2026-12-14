@@ -107,7 +107,7 @@ No existing test was deleted or weakened. No new dependency was added.
 | CLI | `--help`, `--scan` (EICAR detected), `--install-service --dry-run`, `--verify-log`, and an 8-second `--headless` run all worked |
 | Fleet server | `--set-admin-password` worked. The server started on localhost and gave `/login` → 200 and `/api/v1/commands` without credentials → 401. The database file was created 0600. |
 
-**GitHub CI findings (after the first push).** CI also exposed two test-only problems, fixed without weakening any assertion: a Linux test that copied `sleep` under another name (breaks on newer multicall coreutils, which choose behaviour from argv[0]) and a Windows test that compared a path with its 8.3 short form (`RUNNER~1`). I then ran the CI steps locally on Python 3.10 and 3.12 as a non-root user with `TZ=UTC`: all 609 tests pass.
+**GitHub CI findings (after the first push).** CI also exposed two test-only problems, fixed without weakening any assertion: a Linux test that copied `sleep` under another name (newer multicall coreutils refuse to run under a different file name, the copy died, and Defendra correctly treats a process whose executable it cannot read as protected; the test now copies a shell, checks the copy really keeps running, and skips with a message if no program here can) and a Windows test that compared a path with its 8.3 short form (`RUNNER~1`). I then ran the CI steps locally on Python 3.10 and 3.12 as a non-root user with `TZ=UTC`: all 609 tests pass.
 
 ## 6. Not tested and known limitations
 
