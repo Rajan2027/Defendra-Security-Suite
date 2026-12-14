@@ -1,11 +1,45 @@
+﻿# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# IDE
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs
+*.log
+logs/
+
+# Testing and coverage
 .pytest_cache/
-.ruff_cache/
 .coverage
 htmlcov/
+
+# Build files
 build/
 dist/
 *.egg-info/
-.venv/
-venv/
+
+# Temporary files
+*.tmp
+*.bak
