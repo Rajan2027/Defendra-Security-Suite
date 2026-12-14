@@ -111,18 +111,18 @@ No existing test was deleted or weakened. No new dependency was added.
 
 ## 6. Not tested and known limitations
 
-- **The GUI was never launched.** `tkinter` is not installed in the sandbox. GUI edits were limited and are covered only by import-level and unit checks.
+- **The GUI was launched once, headlessly, on Linux only.** Under a virtual display (Xvfb, Python 3.10 with Tk 9.0) it started, built all five pages, took live alerts, handled a selected row and closed cleanly with no Tk callback errors; screenshots were reviewed. It has not been used on Windows or with a real window manager, the system tray was not exercised, and the GUI edits remain covered by unit tests only.
 - **Windows:** the user ran the suite on Windows 11 / Python 3.12 after the audit: 601 tests, 35 skipped, and one failure, which was a POSIX-only test of mine (fixed: skipped on Windows, with a portable test added for the check Windows actually uses). `main.py --help` works. The netsh, schtasks and Windows event-log code paths were not exercised against a real system by me. macOS was not run at all.
 - **Fleet server over TLS and with client certificates** was not exercised. Only `--insecure` on localhost was.
 - VirusTotal hashing still runs synchronously in the alert-emit path. Moving it to a worker queue would change behaviour that existing tests depend on.
 - The GUI kill and quarantine actions have no PID-reuse guard.
 - The audit log has no cross-process lock, and truncation of the tail cannot be detected by the chain alone.
 - Event-log XML is parsed with stdlib ElementTree. The input is local, but a hardened parser would be safer.
-- Phase 7 (UI/UX) is minimal because the GUI could not be run.
+- Phase 7 (UI/UX) is minimal: only a callback-robustness fix and a stronger quarantine warning were made. No visual redesign was attempted.
 
 ## 7. Recommendations
 
-1. Run the suite on Windows and macOS runners in CI, and add a headless Tk job with `xvfb` for the GUI.
+1. Add macOS to the CI matrix, and add a headless Tk smoke test (Xvfb) on Linux for the GUI.
 2. Move VirusTotal lookups to a background queue.
 3. Add a file lock to the audit log. Anchor the chain head externally, for example by forwarding it to the SIEM, so tail truncation is detectable.
 4. (Done) The public-IP checks now share `util.is_internet_host`.
