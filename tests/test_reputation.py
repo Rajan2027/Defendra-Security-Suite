@@ -81,7 +81,7 @@ class DpkgTests(unittest.TestCase):
         self.f = self.t / "bin" / "tool"
         self.f.parent.mkdir()
         self.f.write_bytes(b"genuine")
-        rel = str(self.f).lstrip("/")
+        rel = os.path.realpath(self.f).lstrip("/")             # the code compares resolved paths (Windows 8.3 names like RUNNER~1 expand)
         md5 = hashlib.md5(b"genuine").hexdigest()
         (self.info / "pkg.md5sums").write_text(f"{md5}  {rel}\n")
 

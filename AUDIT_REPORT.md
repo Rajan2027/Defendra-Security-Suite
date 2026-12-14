@@ -57,6 +57,8 @@ The first three HIGH findings were reproduced against the original code before f
 
 - **The scanner reported Defendra's own compiled files as malware.** After any test run or normal use, scanning the Defendra folder raised about 25 CRITICAL/HIGH findings on `__pycache__/*.pyc`, because compiled modules contain the same strings as their source. Found when the user scanned the folder on Windows. A `.pyc` is now trusted only when its program is identical to compiling the checksum-verified, unmodified source; a planted or edited `.pyc` (which Python would run) is still reported. Tested with a tampered file.
 
+- **The report's "alerts per day" bars did not add up to its own total** (found by GitHub CI, which runs in UTC). The period is the last 7×24 h but the bars are calendar days, so alerts from the oldest partial day were dropped from the chart. They now go into the first bar. Present in the original v9; reproduced on it under UTC and US Pacific time; regression test added that runs in five timezones.
+
 ### LOW and INFORMATIONAL
 - **File permissions.** These are now 0600:
   - the alert database
@@ -95,8 +97,8 @@ No existing test was deleted or weakened. No new dependency was added.
 | Check | Result |
 |---|---|
 | Baseline before changes | 508 passed, 7 skipped |
-| `python -m unittest discover -s tests` (the CI method) after changes | 608 tests, OK, 8 skipped |
-| New regression tests (`test_audit_hardening.py`) | 93 tests: 92 passed, 1 skipped (POSIX-only); they cover every fix above |
+| `python -m unittest discover -s tests` (the CI method) after changes | 609 tests, OK, 8 skipped |
+| New regression tests (`test_audit_hardening.py`) | 94 tests: 93 passed, 1 skipped (POSIX-only); they cover every fix above |
 | Coverage | 91% overall. CI requires 72%. |
 | pyflakes on `defendra`, `main.py`, `tests`, `check_install.py` | clean |
 | ruff (E, F, W, B) on `defendra`, `main.py`, `check_install.py` | clean |
@@ -104,6 +106,8 @@ No existing test was deleted or weakened. No new dependency was added.
 | `check_install.py` | 79 files correct, intact |
 | CLI | `--help`, `--scan` (EICAR detected), `--install-service --dry-run`, `--verify-log`, and an 8-second `--headless` run all worked |
 | Fleet server | `--set-admin-password` worked. The server started on localhost and gave `/login` → 200 and `/api/v1/commands` without credentials → 401. The database file was created 0600. |
+
+**GitHub CI findings (after the first push).** CI also exposed two test-only problems, fixed without weakening any assertion: a Linux test that copied `sleep` under another name (breaks on newer multicall coreutils, which choose behaviour from argv[0]) and a Windows test that compared a path with its 8.3 short form (`RUNNER~1`). I then ran the CI steps locally on Python 3.10 and 3.12 as a non-root user with `TZ=UTC`: all 609 tests pass.
 
 ## 6. Not tested and known limitations
 

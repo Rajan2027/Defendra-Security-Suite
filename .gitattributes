@@ -1,0 +1,5 @@
+# Keep LF line endings on every OS: SHA256SUMS.txt / check_install.py compare exact bytes, so CRLF conversion would make every file "different".
+* text=auto eol=lf
+*.ps1 text eol=lf
+*.png binary
+*.ico binary
