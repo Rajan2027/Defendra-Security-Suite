@@ -779,11 +779,32 @@ class ServiceTests(Isolated):
     def test_windows_check_flags_code_that_lives_in_a_user_profile(self):
         # install() uses this location check on Windows (POSIX mode bits mean nothing there), so it must work on every OS
         home = Path.home()
-        with mock.patch.object(service, "MAIN", home / "Downloads" / "Defendra" / "main.py"):
-            self.assertEqual(service._user_writable_windows(), [str(home / "Downloads" / "Defendra" / "main.py")])
+        safe_python = str(Path(home.anchor or "/") / "zz_program_files_like" / "Python312" / "python.exe")
+        mine = str(home / "Downloads" / "Defendra" / "main.py")
+        with mock.patch.object(service, "MAIN", Path(mine)):
+            self.assertEqual(service._user_writable_windows(python=safe_python), [mine])
         elsewhere = Path(home.anchor or "/") / "zz_program_files_like" / "Defendra" / "main.py"
         with mock.patch.object(service, "MAIN", elsewhere):
-            self.assertEqual(service._user_writable_windows(), [])
+            self.assertEqual(service._user_writable_windows(python=safe_python), [])
+
+    def test_windows_check_also_flags_a_python_interpreter_in_a_user_profile(self):
+        home = Path.home()
+        elsewhere = Path(home.anchor or "/") / "zz_program_files_like" / "Defendra" / "main.py"
+        user_python = str(home / "AppData" / "Local" / "Programs" / "Python" / "Python312" / "python.exe")
+        with mock.patch.object(service, "MAIN", elsewhere):
+            self.assertEqual(service._user_writable_windows(python=user_python), [user_python])        # Defendra is safe, its Python is not
+
+    def test_windows_install_is_refused_when_only_the_python_is_in_a_user_profile(self):
+        home = Path.home()
+        elsewhere = Path(home.anchor or "/") / "zz_program_files_like" / "Defendra" / "main.py"
+        user_python = str(home / "AppData" / "Local" / "Programs" / "Python" / "Python312" / "python.exe")
+        with mock.patch.object(service, "MAIN", elsewhere), mock.patch.object(service.config, "IS_WINDOWS", True), \
+                mock.patch.object(service.sys, "executable", user_python):
+            actions, _ = service.install(dry_run=True)
+            self.assertTrue(actions[0].startswith("WARNING:"))
+            self.assertIn("Python", actions[0])
+            with self.assertRaises(RuntimeError):
+                service.install()
 
     @unittest.skipIf(os.name == "nt", "POSIX permission bits; Windows uses _user_writable_windows")
     def test_untrusted_paths_flags_group_and_world_writable_files(self):

@@ -36,7 +36,7 @@ The first three HIGH findings were reproduced against the original code before f
 1. **Ransom-note false positive led to auto-quarantine.** A README containing the word "decrypt" was flagged. The scanner now needs a note-like file name and at least two ransom keywords. Reproduced on the original.
 2. **An nft block that the kernel had already expired stayed in the block table forever.** The address could never be blocked again, and `expire_blocks` returned nothing. "Already gone" results are now treated as success. Reproduced on the original.
 3. **The auth monitor went blind after log rotation.** Rotation and truncation are now detected through the inode and size. Reproduced on the original.
-4. **A privileged service install from user-writable code was possible.** That is a local privilege escalation. `service.install` now refuses a system-wide install when non-admins can edit Defendra's files. The override is `--allow-user-writable`.
+4. **A privileged service install from user-writable code was possible.** That is a local privilege escalation. `service.install` now refuses a system-wide install when non-admins can edit Defendra's files. On Windows it also refuses when the Python interpreter that would run as SYSTEM lives in a user profile (found while preparing a real install: the first version of the check looked only at `main.py`). The override is `--allow-user-writable`.
 5. **Windows overlapping polls double-counted failed logins.** This produced false auto-blocks. Events are now deduplicated by hash.
 
 ### MEDIUM
@@ -97,8 +97,8 @@ No existing test was deleted or weakened. No new dependency was added.
 | Check | Result |
 |---|---|
 | Baseline before changes | 508 passed, 7 skipped |
-| `python -m unittest discover -s tests` (the CI method) after changes | 611 tests, OK, 8 skipped |
-| New regression tests (`test_audit_hardening.py`) | 96 tests: 95 passed, 1 skipped (POSIX-only); they cover every fix above |
+| `python -m unittest discover -s tests` (the CI method) after changes | 613 tests, OK, 8 skipped |
+| New regression tests (`test_audit_hardening.py`) | 98 tests: 97 passed, 1 skipped (POSIX-only); they cover every fix above |
 | Coverage | 91% overall. CI requires 72%. |
 | pyflakes on `defendra`, `main.py`, `tests`, `check_install.py` | clean |
 | ruff (E, F, W, B) on `defendra`, `main.py`, `check_install.py` | clean |
@@ -112,6 +112,7 @@ No existing test was deleted or weakened. No new dependency was added.
 ## 6. Not tested and known limitations
 
 - **The GUI was launched once, headlessly, on Linux only.** Under a virtual display (Xvfb, Python 3.10 with Tk 9.0) it started, built all five pages, took live alerts, handled a selected row and closed cleanly with no Tk callback errors; screenshots were reviewed. It has not been used on Windows or with a real window manager, the system tray was not exercised, and the GUI edits remain covered by unit tests only.
+- **Service and GUI use different data folders.** Data lives in `~/.defendra`; a SYSTEM service's home is not the user's, so the service's alerts, config and quarantine are separate from what a GUI run as the user shows. Alerts from a service are best read through the remote channels (webhook, Telegram, email) or the SIEM file. A shared machine-wide data directory is a design change not made here.
 - **Windows:** the user ran the suite on Windows 11 / Python 3.12 after the audit: 601 tests, 35 skipped, and one failure, which was a POSIX-only test of mine (fixed: skipped on Windows, with a portable test added for the check Windows actually uses). `main.py --help` works. The netsh, schtasks and Windows event-log code paths were not exercised against a real system by me. macOS was not run at all.
 - **Fleet server over TLS and with client certificates** was not exercised. Only `--insecure` on localhost was.
 - VirusTotal hashing still runs synchronously in the alert-emit path. Moving it to a worker queue would change behaviour that existing tests depend on.

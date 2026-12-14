@@ -45,9 +45,14 @@ def install_paths():
     return out
 
 
-def _user_writable_windows(main=None):
-    """Windows: a SYSTEM task that runs code from a user profile is the same hazard; ACLs are not inspected, the location is."""
-    return [str(MAIN)] if str(MAIN).lower().startswith(str(Path.home()).lower()) else []
+def _user_writable_windows(main=None, python=None, home=None):
+    """Windows: a SYSTEM task that runs code from a user profile is the same hazard; ACLs are not inspected, the location is.
+
+    Both halves count: main.py and the Python interpreter that will run it (its libraries, psutil included, live beside it).
+    A user-profile Python can be replaced by any program that user runs, which would then run as SYSTEM.
+    """
+    base = str(home or Path.home()).lower()
+    return [str(p) for p in (main or MAIN, python or sys.executable) if str(p).lower().startswith(base)]
 
 
 def _exec_args(auto):
@@ -111,9 +116,10 @@ def install(auto=False, dry_run=False, allow_user_writable=False):
     if system_wide:
         risky = _user_writable_windows() if config.IS_WINDOWS else untrusted_paths(install_paths())
     if risky:
-        advice = ("Defendra's files can be changed by a non-administrator (" + ", ".join(risky[:3]) + "). A service running as "
-                  "root/SYSTEM from them is a privilege-escalation risk. Install Defendra into a protected folder owned by root/"
-                  "Administrator, or install it as your own user (without sudo). To accept the risk anyway, add --allow-user-writable.")
+        advice = ("Defendra's files or its Python can be changed by a non-administrator (" + ", ".join(risky[:3]) + "). A service running as "
+                  "root/SYSTEM from them is a privilege-escalation risk. Install Defendra (and Python, for all users) into a protected "
+                  "folder owned by root/Administrator, or install it as your own user (without sudo). To accept the risk anyway, "
+                  "add --allow-user-writable.")
         if dry_run:
             actions.insert(0, "WARNING: " + advice)
         elif not allow_user_writable:
