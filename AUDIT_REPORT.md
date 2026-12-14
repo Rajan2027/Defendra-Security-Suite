@@ -97,8 +97,8 @@ No existing test was deleted or weakened. No new dependency was added.
 | Check | Result |
 |---|---|
 | Baseline before changes | 508 passed, 7 skipped |
-| `python -m unittest discover -s tests` (the CI method) after changes | 609 tests, OK, 8 skipped |
-| New regression tests (`test_audit_hardening.py`) | 94 tests: 93 passed, 1 skipped (POSIX-only); they cover every fix above |
+| `python -m unittest discover -s tests` (the CI method) after changes | 611 tests, OK, 8 skipped |
+| New regression tests (`test_audit_hardening.py`) | 96 tests: 95 passed, 1 skipped (POSIX-only); they cover every fix above |
 | Coverage | 91% overall. CI requires 72%. |
 | pyflakes on `defendra`, `main.py`, `tests`, `check_install.py` | clean |
 | ruff (E, F, W, B) on `defendra`, `main.py`, `check_install.py` | clean |
@@ -118,7 +118,7 @@ No existing test was deleted or weakened. No new dependency was added.
 - The GUI kill and quarantine actions have no PID-reuse guard.
 - The audit log has no cross-process lock, and truncation of the tail cannot be detected by the chain alone.
 - Event-log XML is parsed with stdlib ElementTree. The input is local, but a hardened parser would be safer.
-- Phase 7 (UI/UX) is minimal: only a callback-robustness fix and a stronger quarantine warning were made. No visual redesign was attempted.
+- Phase 7 (UI/UX) is minimal: a callback-robustness fix, a stronger quarantine warning, and the critical-alert popup now appears bottom-right like a notification (it had no position, so a window manager could place it over the page being read). No visual redesign was attempted.
 
 ## 7. Recommendations
 

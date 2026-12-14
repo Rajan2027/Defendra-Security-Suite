@@ -15,7 +15,7 @@ import psutil
 
 from .ui_model import (THEME as T, UI_FONTS, MONO_FONTS, SEV_ORDER, SEVERITY_FILTERS, SOURCES, MODULE_LABELS,
                        filter_alerts, severity_counts, open_alerts, overall_status, available_actions,
-                       alerts_empty_message, group_alerts, filter_processes, filter_connections, format_ts, is_public_ip)
+                       alerts_empty_message, group_alerts, filter_processes, filter_connections, format_ts, is_public_ip, popup_position)
 
 NAV = [("overview", "Overview"), ("alerts", "Alerts"), ("processes", "Processes"),
        ("network", "Network"), ("scanner", "Malware scan")]
@@ -816,6 +816,9 @@ class DefendraGUI:
         ttk.Button(row, text="Dismiss", command=w.destroy).pack(side="right")
         ttk.Button(row, text="Open alerts", style="Primary.TButton",
                    command=lambda: (w.destroy(), self.root.deiconify(), self.root.lift(), self.show("alerts"))).pack(side="right", padx=(0, 8))
+        w.update_idletasks()                                    # bottom-right corner like a notification, not over the page being read
+        x, y = popup_position(w.winfo_screenwidth(), w.winfo_screenheight(), w.winfo_reqwidth(), w.winfo_reqheight())
+        w.geometry(f"+{x}+{y}")
 
     # ------------------------------------------------------------------ emergency + shutdown
     def _isolate(self):

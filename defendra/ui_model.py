@@ -69,6 +69,13 @@ def format_ts(ts):
     return time.strftime("%d %b  %H:%M:%S", time.localtime(ts))
 
 
+def popup_position(screen_w, screen_h, win_w, win_h, margin=24, bottom_reserve=72):
+    """Top-left corner for a toast-style window: bottom-right of the screen, clear of the taskbar, never off-screen."""
+    x = max(0, int(screen_w) - int(win_w) - margin)
+    y = max(0, int(screen_h) - int(win_h) - bottom_reserve)
+    return x, y
+
+
 def is_public_ip(value):
     return is_internet_host(value)
 

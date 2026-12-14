@@ -1064,5 +1064,18 @@ class ReportDailyTests(unittest.TestCase):
             time.tzset()
 
 
+# ---------------------------------------------------------------------------------------------------- popup placement
+class PopupPositionTests(unittest.TestCase):
+    def test_toast_goes_bottom_right_clear_of_the_taskbar(self):
+        from defendra.ui_model import popup_position
+        self.assertEqual(popup_position(1920, 1080, 420, 140), (1920 - 420 - 24, 1080 - 140 - 72))
+
+    def test_never_off_screen_even_on_a_tiny_display(self):
+        from defendra.ui_model import popup_position
+        x, y = popup_position(300, 100, 420, 140)
+        self.assertGreaterEqual(x, 0)
+        self.assertGreaterEqual(y, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
