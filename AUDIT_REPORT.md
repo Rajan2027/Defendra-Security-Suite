@@ -117,7 +117,7 @@ No existing test was deleted or weakened. No new dependency was added.
 - **Fleet server over TLS and with client certificates** was not exercised. Only `--insecure` on localhost was.
 - VirusTotal hashing still runs synchronously in the alert-emit path. Moving it to a worker queue would change behaviour that existing tests depend on.
 - The GUI kill and quarantine actions have no PID-reuse guard.
-- The audit log has no cross-process lock, and truncation of the tail cannot be detected by the chain alone.
+- Truncation of the audit log's tail cannot be detected by the chain alone (appends from several processes are now serialised by a lock; see below).
 - Event-log XML is parsed with stdlib ElementTree. The input is local, but a hardened parser would be safer.
 - Phase 7 (UI/UX) is minimal: a callback-robustness fix, a stronger quarantine warning, and the critical-alert popup now appears bottom-right like a notification (it had no position, so a window manager could place it over the page being read). No visual redesign was attempted.
 
@@ -125,8 +125,16 @@ No existing test was deleted or weakened. No new dependency was added.
 
 1. Add macOS to the CI matrix, and add a headless Tk smoke test (Xvfb) on Linux for the GUI.
 2. Move VirusTotal lookups to a background queue.
-3. Add a file lock to the audit log. Anchor the chain head externally, for example by forwarding it to the SIEM, so tail truncation is detectable.
+3. Anchor the audit-log chain head externally, for example by forwarding it to the SIEM, so tail truncation is detectable.
 4. (Done) The public-IP checks now share `util.is_internet_host`.
 5. (Done) `selfprotect` now reuses hashes for unchanged files and does a full rehash every 300 s.
 6. Switch event-log parsing to `defusedxml` if a dependency is acceptable, or to a restricted parser.
 7. Run the fleet server behind TLS with client certificates. Treat `--insecure` as development only.
+
+## Addendum: audit-log cross-process lock
+
+Two processes appending to the same audit log (the service plus the GUI or CLI, or two engines) each kept `seq` and the last hash in memory from start-up, so the second writer continued from a stale position and `verify()` then reported "entry removed or reordered". Reproduced with four processes writing 25 entries each: the chain broke in the current code. The original v9 passed the same run only because its unsynced writes finished before another process could interleave; the `fsync` added earlier widened that window, so the defect was always there.
+
+`AuditLog.append` now takes an exclusive lock on a private sidecar file (`audit.log.lock`, `flock` on POSIX, `msvcrt.locking` on Windows). Inside the lock it re-reads the real end of the log, reading only the last block(s) of the file, so a large log is not re-scanned. It then writes the entry and `fsync`s it. If a crash left a half-written last line, the next entry starts on a new line instead of being glued to it. The entry format and hash chain are unchanged, so existing logs still verify.
+
+Verification: 6 new tests in `tests/test_audit_hardening.py`. Four fail on the previous `audit.py` (two instances, a tail larger than the read block, a torn last line, the private lock file). The multi-process and multi-thread tests also pass on the old code on a lucky run, because the race is timing dependent; the two-instance test covers the same defect deterministically. Full suite: 619 tests pass on Python 3.10 and 3.12 (8 skipped). Not run on Windows here: the `msvcrt` branch is untested, and on Windows an append waits up to about 10 seconds for the lock before raising.

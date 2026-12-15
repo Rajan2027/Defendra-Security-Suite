@@ -6,8 +6,10 @@ redirected into a temporary folder, firewall commands are mocked, and no network
 import collections
 import json
 import os
+import shutil
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1096,6 +1098,72 @@ class PopupPositionTests(unittest.TestCase):
         x, y = popup_position(300, 100, 420, 140)
         self.assertGreaterEqual(x, 0)
         self.assertGreaterEqual(y, 0)
+
+
+# --------------------------- audit log: cross-process lock ---------------------------
+
+class AuditLockTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = os.path.join(self.tmp, "audit.log")
+
+    def test_two_instances_extend_one_chain(self):
+        a, b = audit.AuditLog(self.path), audit.AuditLog(self.path)
+        for i in range(6):
+            (a if i % 2 else b).append("t", {"i": i})
+        ok, n, msg = audit.verify(self.path)
+        self.assertTrue(ok, msg)
+        self.assertEqual(n, 6)
+
+    def test_concurrent_processes_keep_the_chain_valid(self):
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); from defendra.audit import AuditLog; "
+                "a = AuditLog(sys.argv[2]); [a.append('t', {'i': i}) for i in range(20)]")
+        root = os.path.dirname(os.path.dirname(os.path.abspath(audit.__file__)))
+        procs = [subprocess.Popen([sys.executable, "-c", code, root, self.path]) for _ in range(4)]
+        for p in procs:
+            self.assertEqual(p.wait(), 0)
+        ok, n, msg = audit.verify(self.path)
+        self.assertTrue(ok, msg)
+        self.assertEqual(n, 80)
+
+    def test_threads_in_one_process_keep_the_chain_valid(self):
+        log = audit.AuditLog(self.path)
+        threads = [threading.Thread(target=lambda: [log.append("t", {"n": j}) for j in range(15)]) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        ok, n, msg = audit.verify(self.path)
+        self.assertTrue(ok, msg)
+        self.assertEqual(n, 60)
+
+    def test_tail_larger_than_one_read_block(self):
+        log = audit.AuditLog(self.path)
+        log.append("t", {"blob": "x" * 200000})          # one entry far bigger than the 64 KiB read block
+        other = audit.AuditLog(self.path)
+        other.append("t", {"after": 1})
+        log.append("t", {"after": 2})
+        ok, n, msg = audit.verify(self.path)
+        self.assertTrue(ok, msg)
+        self.assertEqual(n, 3)
+
+    def test_half_written_last_line_does_not_glue_entries(self):
+        log = audit.AuditLog(self.path)
+        log.append("t", {"i": 1})
+        with open(self.path, "ab") as f:
+            f.write(b'{"seq": 2, "kind": "t", "da')      # crash in the middle of a write
+        audit.AuditLog(self.path).append("t", {"i": 2})
+        with open(self.path, "rb") as f:
+            lines = [ln for ln in f.read().split(b"\n") if ln.strip()]
+        self.assertEqual(len(lines), 3)                  # the torn line stays on its own line, the new entry is separate
+        self.assertEqual(json.loads(lines[-1])["data"], {"i": 2})
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_lock_file_is_private(self):
+        audit.AuditLog(self.path).append("t", {})
+        self.assertEqual(os.stat(self.path + ".lock").st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":
