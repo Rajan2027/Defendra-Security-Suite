@@ -115,7 +115,7 @@ No existing test was deleted or weakened. No new dependency was added.
 - **Service and GUI use different data folders.** Data lives in `~/.defendra`; a SYSTEM service's home is not the user's, so the service's alerts, config and quarantine are separate from what a GUI run as the user shows. Alerts from a service are best read through the remote channels (webhook, Telegram, email) or the SIEM file. A shared machine-wide data directory is a design change not made here.
 - **Windows:** the user ran the suite on Windows 11 / Python 3.12 after the audit: 601 tests, 35 skipped, and one failure, which was a POSIX-only test of mine (fixed: skipped on Windows, with a portable test added for the check Windows actually uses). `main.py --help` works. The netsh, schtasks and Windows event-log code paths were not exercised against a real system by me. macOS was not run at all.
 - **Fleet server over TLS and with client certificates** was not exercised. Only `--insecure` on localhost was.
-- VirusTotal hashing still runs synchronously in the alert-emit path. Moving it to a worker queue would change behaviour that existing tests depend on.
+- VirusTotal: files up to 4 MiB are still hashed inline in the alert-emit path (about a millisecond), because existing tests depend on that; larger files are hashed on the worker thread (see the addendum below).
 - The GUI kill and quarantine actions have no PID-reuse guard.
 - Truncation of the audit log's tail cannot be detected by the chain alone (appends from several processes are now serialised by a lock; see below).
 - Event-log XML is parsed with stdlib ElementTree. The input is local, but a hardened parser would be safer.
@@ -124,7 +124,6 @@ No existing test was deleted or weakened. No new dependency was added.
 ## 7. Recommendations
 
 1. Add macOS to the CI matrix, and add a headless Tk smoke test (Xvfb) on Linux for the GUI.
-2. Move VirusTotal lookups to a background queue.
 3. Anchor the audit-log chain head externally, for example by forwarding it to the SIEM, so tail truncation is detectable.
 4. (Done) The public-IP checks now share `util.is_internet_host`.
 5. (Done) `selfprotect` now reuses hashes for unchanged files and does a full rehash every 300 s.
@@ -138,3 +137,11 @@ Two processes appending to the same audit log (the service plus the GUI or CLI, 
 `AuditLog.append` now takes an exclusive lock on a private sidecar file (`audit.log.lock`, `flock` on POSIX, `msvcrt.locking` on Windows). Inside the lock it re-reads the real end of the log, reading only the last block(s) of the file, so a large log is not re-scanned. It then writes the entry and `fsync`s it. If a crash left a half-written last line, the next entry starts on a new line instead of being glued to it. The entry format and hash chain are unchanged, so existing logs still verify.
 
 Verification: 6 new tests in `tests/test_audit_hardening.py`. Four fail on the previous `audit.py` (two instances, a tail larger than the read block, a torn last line, the private lock file). The multi-process and multi-thread tests also pass on the old code on a lucky run, because the race is timing dependent; the two-instance test covers the same defect deterministically. Full suite: 619 tests pass on Python 3.10 and 3.12 (8 skipped). Not run on Windows here: the `msvcrt` branch is untested, and on Windows an append waits up to about 10 seconds for the lock before raising.
+
+## Addendum: VirusTotal hashing off the alert path
+
+The network lookups were already on a worker thread; the part still running in `VirusTotal.handle` (called for every alert) was `sha256_of(alert.path)`, which reads the whole file, up to the 200 MiB default cap, before the alert is stored. Measured here on a 150 MiB file: 123 ms blocked on a fast, cached disk, and 0 ms after the change. A cold or slow disk would stall longer, since every alert waits behind that hash.
+
+Files up to 4 MiB (`SYNC_HASH_BYTES`) are hashed inline exactly as before, so the existing behaviour and tests are unchanged. A larger file is queued by path and the worker finishes the hash (`_prepare`), checks the cache, de-duplicates against pending lookups and only then rate-limits and queries. A queued file that has since vanished or is unreadable is dropped. Repeated alerts for the same big file queue once.
+
+Verification: 6 new tests in `tests/test_audit_hardening.py`; five fail on the previous `reputation.py`. All 40 existing reputation tests pass unmodified. Full suite: 625 tests pass on Python 3.10 and 3.12 (8 skipped). The lookup itself was only exercised against a local fake VirusTotal server, never the real service.

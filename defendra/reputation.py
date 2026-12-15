@@ -39,6 +39,9 @@ VT_DEFAULT = {"enabled": False, "api_key": "", "min_engines": 5, "base_url": "ht
               "allow_insecure_http": False, "max_file_mb": 200, "cache_days": 7}
 
 
+SYNC_HASH_BYTES = 4 * 1048576     # files up to this size are hashed inline (about a millisecond); bigger ones on the worker
+
+
 def sha256_of(path, limit=None):
     h = hashlib.sha256()
     try:
@@ -252,22 +255,49 @@ class VirusTotal:
         if alert.level < 2:                                      # MEDIUM and above only
             return
         try:
-            if not os.path.isfile(alert.path) or os.path.getsize(alert.path) > self.s["max_file_mb"] * 1048576:
+            if not os.path.isfile(alert.path):
                 return
+            size = os.path.getsize(alert.path)
         except OSError:
+            return
+        if size > self.s["max_file_mb"] * 1048576:
+            return
+        if size > SYNC_HASH_BYTES:                               # hashing a big file here would stall every alert behind it
+            self._enqueue(alert.path, None, ("file", alert.path))
             return
         digest = sha256_of(alert.path)
         if not digest or digest in self.pending:
             return
+        if self._from_cache(alert.path, digest):
+            return
+        self._enqueue(alert.path, digest, digest)
+
+    def _from_cache(self, path, digest):
         cached = self.cache.get(digest)
         if cached and time.time() - cached["ts"] < self.s["cache_days"] * 86400:
-            self._conclude(alert.path, digest, cached.get("result"))
+            self._conclude(path, digest, cached.get("result"))
+            return True
+        return False
+
+    def _enqueue(self, path, digest, key):
+        if key in self.pending:
             return
         try:
-            self.q.put_nowait((alert.path, digest))
-            self.pending.add(digest)
+            self.q.put_nowait((path, digest))
+            self.pending.add(key)
         except queue.Full:
             self.last_error = "VirusTotal queue full; some lookups were skipped"
+
+    def _prepare(self, path, digest):
+        """Worker side: finish the hashing that handle() deferred. Returns the digest to look up, or None if nothing is left to do."""
+        if digest is not None:
+            return digest
+        self.pending.discard(("file", path))
+        digest = sha256_of(path)
+        if not digest or digest in self.pending or self._from_cache(path, digest):
+            return None
+        self.pending.add(digest)
+        return digest
 
     # network
     def lookup(self, digest):
@@ -318,6 +348,9 @@ class VirusTotal:
             try:
                 path, digest = self.q.get(timeout=1)
             except queue.Empty:
+                continue
+            digest = self._prepare(path, digest)
+            if digest is None:
                 continue
             wait = self.MIN_INTERVAL - (time.time() - self._last)
             if wait > 0 and self._stop.wait(wait):

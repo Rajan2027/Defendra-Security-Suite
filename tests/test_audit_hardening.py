@@ -1166,5 +1166,66 @@ class AuditLockTests(unittest.TestCase):
         self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
 
 
+# --------------------------- VirusTotal: big files are hashed off the alert path ---------------------------
+
+class VirusTotalDeferredHashTests(unittest.TestCase):
+    def setUp(self):
+        from defendra import reputation
+        self.R = reputation
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.alerts = SimpleNamespace(emitted=[], emit=lambda a: self.alerts.emitted.append(a), subscribe=lambda f: None)
+        self.f = self.tmp / "big.bin"
+        self.f.write_bytes(b"x" * 2048)
+        cfg = {"reputation": {"virustotal": {"enabled": True, "api_key": "K", "min_engines": 1}}}
+        self.vt = reputation.VirusTotal(cfg, self.alerts, cache_path=self.tmp / "c.json")
+        self.alert = Alert("HIGH", "MALWARE", "Bad", "d", path=str(self.f))
+
+    def test_big_file_is_not_hashed_in_handle(self):
+        with mock.patch.object(self.R, "SYNC_HASH_BYTES", 1024), \
+                mock.patch.object(self.R, "sha256_of", side_effect=AssertionError("hashed on the alert path")):
+            self.vt.handle(self.alert)
+        self.assertEqual(self.vt.q.qsize(), 1)
+        self.assertEqual(self.vt.q.get_nowait(), (str(self.f), None))
+
+    def test_small_file_is_still_hashed_inline(self):
+        self.vt.handle(self.alert)
+        path, digest = self.vt.q.get_nowait()
+        self.assertEqual(digest, self.R.sha256_of(self.f))
+
+    def test_repeated_alerts_for_a_big_file_queue_once(self):
+        with mock.patch.object(self.R, "SYNC_HASH_BYTES", 1024):
+            for _ in range(5):
+                self.vt.handle(self.alert)
+        self.assertEqual(self.vt.q.qsize(), 1)
+
+    def test_worker_finishes_the_hash(self):
+        with mock.patch.object(self.R, "SYNC_HASH_BYTES", 1024):
+            self.vt.handle(self.alert)
+        path, digest = self.vt.q.get_nowait()
+        got = self.vt._prepare(path, digest)
+        self.assertEqual(got, self.R.sha256_of(self.f))
+        self.assertIn(got, self.vt.pending)
+        self.assertNotIn(("file", path), self.vt.pending)
+
+    def test_worker_uses_the_cache_for_a_big_file(self):
+        digest = self.R.sha256_of(self.f)
+        self.vt.cache[digest] = {"ts": time.time(), "result": [9, 70]}
+        with mock.patch.object(self.R, "SYNC_HASH_BYTES", 1024):
+            self.vt.handle(self.alert)
+        path, d = self.vt.q.get_nowait()
+        self.assertIsNone(self.vt._prepare(path, d))             # nothing to look up on the network
+        self.assertEqual(len(self.alerts.emitted), 1)
+        self.assertIn("9 of 70", self.alerts.emitted[0].title)
+
+    def test_big_file_that_vanished_is_skipped(self):
+        with mock.patch.object(self.R, "SYNC_HASH_BYTES", 1024):
+            self.vt.handle(self.alert)
+        path, d = self.vt.q.get_nowait()
+        self.f.unlink()
+        self.assertIsNone(self.vt._prepare(path, d))
+        self.assertFalse(self.vt.pending)
+
+
 if __name__ == "__main__":
     unittest.main()
